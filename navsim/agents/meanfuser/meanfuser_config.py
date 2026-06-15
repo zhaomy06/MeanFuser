@@ -28,7 +28,15 @@ class MeanfuserConfig:
     
     noise_type: str = 'multi_gaussian'  # 'gaussian', 'norm_trajs', 'multi_gaussian'
     noise_std: float = 1
-    
+
+    # IMF (Improved Mean Flows) Solution-1: boundary-condition re-parameterization.
+    # When True, the JVP tangent uses the network-predicted marginal velocity
+    # v_theta = u_theta(z_t, t, t) instead of the conditional velocity (e - x),
+    # yielding a legitimate prediction function V_theta(z_t) and lower-variance,
+    # more stable training. No extra inference cost; v_theta is trained for free
+    # by the r == t samples already present in the batch.
+    use_imf_boundary_v: bool = True
+
     use_fm_cfg: bool = False  # Use Classifier-free Guidance for the mean flow model
     num_sample_steps: int = 1  # Number of sample steps for the mean flow model
     num_proposals: int = 8  # Number of proposals for the mean flow model

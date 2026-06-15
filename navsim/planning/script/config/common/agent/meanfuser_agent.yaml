@@ -9,7 +9,7 @@ config:
   lidar_seq_len: 4
   
   num_proposals: 8
-  navtrain_mean_std_path: 'tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl'
+  navtrain_mean_std_path: '/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl'
 
   noise_type: 'multi_gaussian'  # 'gaussian', 'norm_trajs', 'multi_gaussian'
 
