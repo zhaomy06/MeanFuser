@@ -1,6 +1,7 @@
 from typing import Tuple
 from pathlib import Path
 import logging
+import os
 import random
 import datetime
 import numpy as np
@@ -9,11 +10,7 @@ from hydra.utils import instantiate
 from omegaconf import DictConfig
 from torch.utils.data import DataLoader
 import pytorch_lightning as pl
-# import wandb
-# from pytorch_lightning.loggers.wandb import WandbLogger
-# import swanlab as wandb
-# from swanlab.integration.pytorch_lightning import SwanLabLogger as WandbLogger
-from pytorch_lightning.loggers import TensorBoardLogger
+from swanlab.integration.pytorch_lightning import SwanLabLogger
 from pytorch_lightning.strategies import DDPStrategy
 from navsim.agents.abstract_agent import AbstractAgent
 from navsim.common.dataclasses import SceneFilter
@@ -124,7 +121,7 @@ def main(cfg: DictConfig) -> None:
             cache_path=cfg.cache_path,
             feature_builders=agent.get_feature_builders(),
             target_builders=agent.get_target_builders(),
-            log_names=cfg.test_logs,
+            log_names=cfg.val_logs,
             is_training=False,
         )
     else:
@@ -134,24 +131,30 @@ def main(cfg: DictConfig) -> None:
     logger.info("Building Datasets")
     train_dataloader = DataLoader(train_data, **cfg.dataloader.params, shuffle=True)
     val_dataloader = DataLoader(val_data, **cfg.dataloader.params, shuffle=False)
-    logger.info("Num training samples: %d", len(train_data))
-    logger.info("Num validation samples: %d", len(val_data))
-
-    if 'debug' in cfg.experiment_name:
-        wandb_logger = None
-    else:
-        wandb_logger = TensorBoardLogger(
-            save_dir=f"{cfg.output_dir}/tensorboard_logs/",
-            name=cfg.experiment_uid,
-            default_hp_metric=False,
+    logger.info("Num training samples: %d", len(train_data))#85109
+    logger.info("Num validation samples: %d", len(val_data))#18179
+    if len(val_data) == 0:
+        logger.warning(
+            "Validation dataset is empty. No validation loop will run, and callbacks monitoring val_loss will not save checkpoints."
         )
+
+    # SwanLab cloud logging only (no TensorBoard logger).
+    os.environ.setdefault("SWANLAB_MODE", "cloud")
+    train_logger = SwanLabLogger(
+        project=cfg.experiment_name,
+        experiment_name=cfg.experiment_uid,
+        description="MeanFuser training",
+        mode=os.environ.get("SWANLAB_MODE", "cloud"),
+        logdir=f"{cfg.output_dir}/swanlab_logs",
+        save_dir=cfg.output_dir,
+    )
 
     logger.info("Building Trainer")
     if cfg.trainer.params.get('strategy') is not None:
         cfg.trainer.params.__delattr__('strategy')
     trainer = pl.Trainer(**cfg.trainer.params,
                             callbacks=agent.get_training_callbacks(),
-                            logger=wandb_logger,
+                            logger=train_logger,
                             strategy=DDPStrategy(
                                 static_graph=False, 
                                 timeout=datetime.timedelta(seconds=3600),

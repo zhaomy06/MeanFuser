@@ -1,0 +1,60 @@
+{
+  "source_file": "/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl",
+  "output_dir": "/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise",
+  "keys": [
+    "cluster_trajs",
+    "center_points",
+    "center_std"
+  ],
+  "fields": {
+    "cluster_trajs": {
+      "metadata": {
+        "type": "torch.Tensor",
+        "shape": [
+          8,
+          8,
+          3
+        ],
+        "dtype": "torch.float32",
+        "numel": 192,
+        "min": -2.120612859725952,
+        "max": 45.38140106201172,
+        "mean": 4.649116039276123
+      },
+      "csv": "/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std__cluster_trajs.csv",
+      "json": "/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std__cluster_trajs.json"
+    },
+    "center_points": {
+      "metadata": {
+        "type": "torch.Tensor",
+        "shape": [
+          8,
+          4
+        ],
+        "dtype": "torch.float32",
+        "numel": 32,
+        "min": -0.5138453245162964,
+        "max": 0.9975579380989075,
+        "mean": 0.26657000184059143
+      },
+      "csv": "/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std__center_points.csv",
+      "json": "/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std__center_points.json"
+    },
+    "center_std": {
+      "metadata": {
+        "type": "torch.Tensor",
+        "shape": [
+          8,
+          4
+        ],
+        "dtype": "torch.float32",
+        "numel": 32,
+        "min": 0.10000000149011612,
+        "max": 0.10000000149011612,
+        "mean": 0.10000000894069672
+      },
+      "csv": "/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std__center_std.csv",
+      "json": "/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std__center_std.json"
+    }
+  }
+}

@@ -72,8 +72,10 @@ class MeanFlowHead(nn.Module):
         if self.config.noise_type == 'multi_gaussian':
             with open(self.config.navtrain_mean_std_path, 'rb') as f:
                 mean_std = pickle.load(f)
-            self.cluster_trajs = nn.Parameter(mean_std['cluster_trajs'], requires_grad=False)
+            self.cluster_trajs = nn.Parameter(mean_std['cluster_trajs'], requires_grad=False)#shape: [8, 8, 3]
+            #训练集里统计/聚类出来的 8 类典型未来轨迹模式
             self.gaussian_mean = nn.Parameter(mean_std['center_points'], requires_grad=False) * 0.5
+            #  表示空间里的 8 个高斯中心
             self.gaussian_std = nn.Parameter(mean_std['center_std'], requires_grad=False)
     
     def sample_time_steps(self, batch_size, device):
@@ -106,22 +108,30 @@ class MeanFlowHead(nn.Module):
         Compute MeanFlow loss for trajectory data (shape: [batch, num_points, features])
         """
         batch_size = trajectories.shape[0]
-        trajectories = trajectories.float()
+        trajectories = trajectories.float()#真值轨迹[8, 8, 3]
         device = trajectories.device
         dtype = trajectories.dtype
 
-        x_t = diff_traj(trajectories)
-        
+        x_t = diff_traj(trajectories)#转成 delta 表示  x_t [8, 8, 4]
+        # 先看每条真值轨迹最接近哪一个 cluster_trajs，然后用同索引的 gaussian_mean 和 gaussian_std 来生成噪声 e。
         if self.config.noise_type == 'gaussian':
             e = torch.randn_like(x_t) * self.config.noise_std
         elif self.config.noise_type == 'multi_gaussian':
-            cluster_centers = self.cluster_trajs.unsqueeze(0).to(device)  # [1,num_proposals,8,4]
+            cluster_centers = self.cluster_trajs.unsqueeze(0).to(device)  
+            #典型轨迹  [1,num_proposals,8,3]
             min_index = torch.norm(trajectories[:,None,] - cluster_centers, dim=-1).mean(dim=-1).argmin(dim=-1)
+            #举例：
+            # min_index = [2, 0, 7, 1, 1, 4, 3, 2]
+            # 第 0 个样本最像 cluster 2
+            # 第 1 个样本最像 cluster 0
+            # 第 2 个样本最像 cluster 7
             mean = self.gaussian_mean.unsqueeze(0).unsqueeze(2).to(device)  # [1, num_proposals, 1, 4]
+            # [8, 4] -> [1, 8, 1, 4]
             std = self.gaussian_std.unsqueeze(0).unsqueeze(2).to(device)
             size = (batch_size, mean.shape[1], HORIZON, ACTION_DIM_DELTA)
-            e = torch.randn(size, device=device) * std + mean  # [bs, num_proposals, 8, 4]
+            e = torch.randn(size, device=device) * std + mean  # [8, 8, 8, 4]
             e = e.gather(1, min_index[:,None,None,None].expand(-1, 1,HORIZON, ACTION_DIM_DELTA)).squeeze(1).to(dtype)
+            # e  gather 后： [8, 1, 8, 4]   然后 -> [8, 8, 4]
         else:
             raise ValueError(f"Unknown noise type: {self.config.noise_type}")
         
@@ -132,10 +142,12 @@ class MeanFlowHead(nn.Module):
         # Sample time steps
         r, t = self.sample_time_steps(batch_size, device)
         r, t = r.view(-1, 1, 1), t.view(-1, 1, 1)
-
+        # r [8, 1, 1]
+        # t [8, 1, 1]
         z_t = (1 - t) * x_t + t * e
         v_t = e - x_t
-
+        # z_t [8, 8, 4]
+        # v_t [8, 8, 4]
         drdt = torch.zeros_like(r)
         dtdt = torch.ones_like(t)
 
@@ -145,7 +157,7 @@ class MeanFlowHead(nn.Module):
             return self.model(z, cur_r.view(-1), cur_t.view(-1), bev_query, context_query)
 
         primals = (z_t, r, t)
-        tangents = (v_hat, drdt, dtdt)
+        tangents = (v_hat, drdt, dtdt)# _ 0 1 
         
         if self.create_graph:
             # Enable the Math or Efficient attention backends
@@ -160,6 +172,7 @@ class MeanFlowHead(nn.Module):
         # error = u[0] - u_target.detach()
 
         v_pred = u[0] + (t - r) * dudt[0].detach()
+        # v_pred的含义是在t时刻的瞬时速度，与r无关
         error = v_hat - v_pred
         meanflow_loss = F.l1_loss(v_pred, v_hat)
         
@@ -169,20 +182,21 @@ class MeanFlowHead(nn.Module):
     def sample(self, encoder_output, gt_trajectorys=None):
         result = {}
 
-        bev_query = encoder_output['bev_query']
-        context_query = encoder_output.get('context_query', None) 
+        bev_query = encoder_output['bev_query']# [8, 1024, 128]
+        context_query = encoder_output.get('context_query', None) # [8, 30, 128]
         device = bev_query.device
         dtype = bev_query.dtype
 
-        BS = bev_query.shape[0]
-        NUM_PROPOSALS = self.config.num_proposals
+        BS = bev_query.shape[0]#8
+        NUM_PROPOSALS = self.config.num_proposals#8
 
         bev_query = bev_query.repeat_interleave(NUM_PROPOSALS, dim=0)
         if context_query is not None:
             context_query = context_query.repeat_interleave(NUM_PROPOSALS, dim=0)
-
-        size=(BS * NUM_PROPOSALS, HORIZON, ACTION_DIM_DELTA)
-        
+        # bev_query     [8, 1024, 128] -> [64, 1024, 128]
+        # context_query [8, 30, 128]   -> [64, 30, 128]
+        size=(BS * NUM_PROPOSALS, HORIZON, ACTION_DIM_DELTA)# [64, 8, 4]
+        # 4 : [x_diff_norm, y_diff_norm, sin(heading), cos(heading)]
         if self.config.noise_type == 'gaussian':
             e = torch.randn(size, device=device) * self.config.noise_std
         elif self.config.noise_type == 'multi_gaussian':
@@ -190,14 +204,18 @@ class MeanFlowHead(nn.Module):
             repeat_num = self.config.num_proposals // self.gaussian_mean.shape[0]
             mean = self.gaussian_mean.unsqueeze(0).unsqueeze(2).to(device).repeat_interleave(repeat_num, dim=1)
             std = self.gaussian_std.unsqueeze(0).unsqueeze(2).to(device).repeat_interleave(repeat_num, dim=1)
+            # mean [1, 8, 1, 4]
+            # std  [1, 8, 1, 4]
             e = torch.randn((BS, NUM_PROPOSALS, HORIZON, ACTION_DIM_DELTA), device=device) * std + mean
+            # e [8, 8, 8, 4]
             e = e.view(size).to(dtype)
-
+            # e [64, 8, 4]
         if self.config.num_sample_steps == 1:  
-            r = torch.zeros(BS*NUM_PROPOSALS, device=device)
-            t = torch.ones(BS*NUM_PROPOSALS, device=device)
+            r = torch.zeros(BS*NUM_PROPOSALS, device=device)#64
+            t = torch.ones(BS*NUM_PROPOSALS, device=device)#64
             u = self.model(e, r, t, bev_query, context_query, training=False)
             x0 = e - u
+            # [64, 8, 4]
         
         elif self.config.num_sample_steps > 1:
             z = e
@@ -219,8 +237,9 @@ class MeanFlowHead(nn.Module):
             raise ValueError(f"Unsupported number of sample steps: {self.config.num_sample_steps}")
         
         traj = cumsum_traj(x0)
-        result['pred_diff_traj'] = x0.view(BS, NUM_PROPOSALS, HORIZON, -1)
-        result['pred_trajectorys'] = traj.view(BS, NUM_PROPOSALS, HORIZON, ACTION_DIM_ORI)
+        # traj [64, 8, 3]    [x, y, heading]
+        result['pred_diff_traj'] = x0.view(BS, NUM_PROPOSALS, HORIZON, -1)# [8, 8, 8, 4] 每条 8 个未来点，每点是 delta 表示
+        result['pred_trajectorys'] = traj.view(BS, NUM_PROPOSALS, HORIZON, ACTION_DIM_ORI)#[8, 8, 8, 3]
 
         return result
 
@@ -264,10 +283,10 @@ class MeanfuserModel(nn.Module):
         status_feature: torch.Tensor = features["status_feature"]
 
         if isinstance(camera_feature, list):
-            camera_feature = camera_feature[-1]
+            camera_feature = camera_feature[-1]#[8, 3, 256, 1024]
         if isinstance(status_feature, list):
-            status_feature = status_feature[-1]
-        if self._config.latent:
+            status_feature = status_feature[-1]#[8, 8]
+        if self._config.latent:#latent为true
             lidar_feature = None
         else:
             lidar_feature: torch.Tensor = features["lidar_feature"]
@@ -276,35 +295,46 @@ class MeanfuserModel(nn.Module):
         encoder_output = {}
        
         bev_feature_upscale, bev_feature, _ = self._backbone(camera_feature, lidar_feature)
-        
+        # bev_feature_upscale  [8, 64, 64, 64]  用于 BEV semantic head 的高分辨率 BEV 特征图
+        # bev_feature          [8, 512, 8, 8]  用于 transformer key/value 的低分辨率 BEV 表征
         encoder_output['bev_feature_upscale'] = bev_feature_upscale.clone()
-        cross_bev_feature = bev_feature_upscale
+        cross_bev_feature = bev_feature_upscale#[8, 64, 64, 64]
         bev_spatial_shape = bev_feature_upscale.shape[2:]
         concat_cross_bev_shape = bev_feature.shape[2:]
         
         bev_feature = self._bev_downscale(bev_feature).flatten(-2, -1).permute(0, 2, 1)
-
+        # bev_feature [8, 512, 8, 8] -> [8, 128, 8, 8] -> [8, 128, 64] -> [8, 64, 128]
         # status_feature[:,:4] *= 0
         status_encoding = self._status_encoding(status_feature).unsqueeze(1)
-        
+        #status_encoding  [8, 1, 128]
         keyval = torch.concatenate([bev_feature, status_encoding], dim=1)
+        #keyval [8, 65, 128]
         keyval = keyval + self._keyval_embedding.weight[None, ...]
         
         concat_cross_bev = keyval[:,:-1].permute(0,2,1).contiguous().view(batch_size, -1, concat_cross_bev_shape[0], concat_cross_bev_shape[1])
         concat_cross_bev = F.interpolate(concat_cross_bev, size=bev_spatial_shape, mode='bilinear', align_corners=False)
-        cross_bev_feature = torch.cat([concat_cross_bev, cross_bev_feature], dim=1)  # [bs,64+d_model,64,64]
-        cross_bev_feature = F.interpolate(cross_bev_feature, scale_factor=0.5)
+        #[8, 128, 64, 64]
+        cross_bev_feature = torch.cat([concat_cross_bev, cross_bev_feature], dim=1)  #  [8, 192, 64, 64]
+        cross_bev_feature = F.interpolate(cross_bev_feature, scale_factor=0.5)#空间降采样
         cross_bev_feature = self.bev_proj(cross_bev_feature.flatten(-2,-1).permute(0,2,1))
-
+        # cross_bev_feature [8, 1024, 128]
         query = self._query_embedding.weight[None, ...].repeat(batch_size, 1, 1)
+        #query [8, 31, 128]
         query_out = self._tf_decoder(query, keyval)
+        #query_out [8, 31, 128]
         trajectory_query, context_query = query_out.split(self._query_splits, dim=1)
-        
+        #trajectory_query [8, 1, 128]
+        #context_query    [8, 30, 128]
         encoder_output['status_query'] = status_encoding.clone()
         encoder_output['bev_query'] = cross_bev_feature
         encoder_output['trajectory_query'] = trajectory_query.clone()
         encoder_output['context_query'] = context_query.clone()
         return encoder_output
+        # encoder_output["bev_feature_upscale"]  [8, 64, 64, 64]  给 BEV semantic loss 用
+        # encoder_output["status_query"]         [8, 1, 128]
+        # encoder_output["bev_query"]            [8, 1024, 128]  给 MeanFlow trajectory sampler 用
+        # encoder_output["trajectory_query"]     [8, 1, 128]
+        # encoder_output["context_query"]        [8, 30, 128]  给 ARM refinement 用
 
     def get_meanfuser_loss(self, predictions, targets):
         results = {}
@@ -341,12 +371,23 @@ class MeanfuserModel(nn.Module):
         # Context Encoder
         encoder_output = self.encoder(features, targets)
         results['encoder_output'] = encoder_output
+        # encoder_output["bev_feature_upscale"]  [8, 64, 64, 64]  给 BEV semantic loss 用
+        # encoder_output["status_query"]         [8, 1, 128]
+        # encoder_output["bev_query"]            [8, 1024, 128]  给 MeanFlow trajectory sampler 用
+        # encoder_output["trajectory_query"]     [8, 1, 128]
+        # encoder_output["context_query"]        [8, 30, 128]  给 ARM refinement 用
+
+
 
         # Multi-modal Sample
         trajectorys = self._meanflow_head.sample(encoder_output, targets['trajectory'])
         results.update(trajectorys)
+        # "pred_diff_traj": [8, 8, 8, 4],
+        # "pred_trajectorys": [8, 8, 8, 3],
 
         arm_model_output = self._arm_model_head(trajectorys, encoder_output)
         results.update(arm_model_output)
+        # prediction["trajectory"]       [8, 8, 3]
+        # prediction["diff_trajectory"]  [8, 8, 4]
         
         return results

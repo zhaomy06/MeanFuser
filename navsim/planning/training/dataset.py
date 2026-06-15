@@ -258,7 +258,7 @@ class Dataset(torch.utils.data.Dataset):
         for token in tqdm(tokens_to_cache, desc="Caching Dataset"):
             self._cache_scene_with_token(token)
 
-    def __len__(self) -> None:
+    def __len__(self) -> int:
         """
         :return: number of samples to load
         """

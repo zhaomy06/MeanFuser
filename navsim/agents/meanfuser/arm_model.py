@@ -68,7 +68,7 @@ class ARMModel(nn.Module):
             torch.nn.init.ones_(module.weight)
     
     def get_arm_loss(self, predictions, targets):
-        pred_delta_traj = predictions["diff_trajectory"]
+        pred_delta_traj = predictions["diff_trajectory"]#[8, 8, 4]
 
         dtype = pred_delta_traj.dtype
         gt_delta_trajectory = diff_traj(targets["trajectory"].to(dtype))
@@ -77,17 +77,21 @@ class ARMModel(nn.Module):
         return arm_loss
     
     def forward(self, outputs_dict, encoder_outputs):
-        context_query = encoder_outputs.get('context_query', None)
-        trajectorys = outputs_dict['pred_diff_traj']
+        context_query = encoder_outputs.get('context_query', None)# [8, 30, 128]
+        trajectorys = outputs_dict['pred_diff_traj']# [8, 8, 8, 4]
         bs, num_proposals, num_poses, dim = trajectorys.shape
 
         embedded_vocab = self.traj_encoder(trajectorys.view(bs, num_proposals, -1))
+        # [8, 8, 8, 4] -> [8, 8, 32] -> [8, 8, 256] -> [8, 8, 128]
         cross_attn_output = self.bev_cross_attn(embedded_vocab, context_query).contiguous()
-        
+        # cross_attn_output: [8, 8, 128]  每条候选轨迹都融合了当前场景上下文信息
         cross_attn_output = self.norm1(cross_attn_output)
         embedded_vocab = embedded_vocab + cross_attn_output
+        #embedded_vocab: [8, 8, 128]
         waypoints = self.trajectory_recon(embedded_vocab.view(bs,-1)).view(bs, num_poses, -1)
-        
+        #  [8, 8, 128] -> [8, 1024] -> [8, 128] -> [8, 128] -> [8, 32] -> [8, 8, 4]
         trajectory = cumsum_traj(waypoints)
 
         return {"trajectory": trajectory, 'diff_trajectory': waypoints}
+        # prediction["trajectory"]       [8, 8, 3]
+        # prediction["diff_trajectory"]  [8, 8, 4]

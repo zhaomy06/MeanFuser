@@ -22,5 +22,5 @@ config:
     interval_length: 0.5
 
 checkpoint_path: null
-lr: 1e-4
+lr: 2e-4
 max_epochs: 100

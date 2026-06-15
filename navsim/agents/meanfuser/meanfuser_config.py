@@ -32,7 +32,7 @@ class MeanfuserConfig:
     use_fm_cfg: bool = False  # Use Classifier-free Guidance for the mean flow model
     num_sample_steps: int = 1  # Number of sample steps for the mean flow model
     num_proposals: int = 8  # Number of proposals for the mean flow model
-    navtrain_mean_std_path: str = 'tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl'
+    navtrain_mean_std_path: str = '/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl'
 
     decoder_layers: int = 1  # Number of layers in the meanflow decoder
     decoder_nhead: int = 8  # Number of heads in the meanflow decoder
@@ -47,9 +47,9 @@ class MeanfuserConfig:
 
     # image encoder architecture
     image_architecture: str = "resnet34"
-    resnet18_ckpt_path: str = "xxx/resnet18_model.bin"
-    resnet34_ckpt_path: str = "xxx/resnet34_model.bin"
-    resnet50_ckpt_path: str = "xxx/resnet50_model.bin"
+    resnet18_ckpt_path: str = "/data/zhaomy/code/navsim_workspace/MeanFuser/exp/resnet18_model.bin"
+    resnet34_ckpt_path: str = "/data/zhaomy/code/navsim_workspace/MeanFuser/exp/resnet34_model.bin"
+    resnet50_ckpt_path: str = "/data/zhaomy/code/navsim_workspace/MeanFuser/exp/resnet50_model.bin"
 
     # lidar encoder architecture
     lidar_architecture: str = "resnet34"
@@ -58,8 +58,9 @@ class MeanfuserConfig:
     latent_rad_thresh: float = 4 * np.pi / 9
     
     lr_mult_backbone: float = 1.0
-    backbone_wd: float = 0
-    weight_decay: float = 0
+    # Paper 5.2: AdamW with weight decay 0.1
+    backbone_wd: float = 0.1
+    weight_decay: float = 0.1
 
     max_height_lidar: float = 100.0
     pixels_per_meter: float = 4.0

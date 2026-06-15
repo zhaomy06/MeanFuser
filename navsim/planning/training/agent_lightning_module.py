@@ -26,7 +26,21 @@ class AgentLightningModule(pl.LightningModule):
         :return: scalar loss
         """
         features, targets = batch
+        # features["camera_feature"]      list 长度 1
+        # features["camera_feature"][0]   [8, 3, 256, 1024]
+        # features["status_feature"]      list 长度 1
+        # features["status_feature"][0]   [8, 8]
+        # features["lidar_feature"]       [8, 1, 256, 256]
+        # targets["trajectory"]        [8, 8, 3]
+        # targets["agent_states"]      [8, 30, 5]
+        # targets["agent_labels"]      [8, 30]
+        # targets["bev_semantic_map"]  [8, 128, 256]
         prediction = self.agent.forward(features, targets)
+        # prediction["encoder_output"]    dict
+        # prediction["pred_diff_traj"]    [8, 8, 8, 4]
+        # prediction["pred_trajectorys"]  [8, 8, 8, 3]
+        # prediction["trajectory"]        [8, 8, 3]
+        # prediction["diff_trajectory"]   [8, 8, 4]
         loss_dict = self.agent.compute_loss(features, targets, prediction)
         
         return loss_dict

@@ -188,9 +188,10 @@ class SemanticMapHead(nn.Module):
         )
 
     def forward(self, bev_feature, targets):
+        # bev_feature [8, 64, 64, 64]
         bev_semantic_map = self._bev_semantic_head(bev_feature)
-        
+        #pred_bev_semantic_map [8, 7, 128, 256] 7是BEV 语义类别数
         # compute loss
         bev_semantic_loss = F.cross_entropy(bev_semantic_map, targets["bev_semantic_map"].long())
-
+        #targets["bev_semantic_map"]        [8, 128, 256]
         return bev_semantic_loss, bev_semantic_map

@@ -1,17 +1,18 @@
 export HYDRA_FULL_ERROR=1
 
-NAVSIM_WORKSPACE="xxx/navsim_workspace"  # Replace with your actual workspace path
+NAVSIM_WORKSPACE="/data/zhaomy/code/navsim_workspace"
 export NUPLAN_MAP_VERSION="nuplan-maps-v1.0"
 export NAVSIM_DEVKIT_ROOT="${NAVSIM_WORKSPACE}/MeanFuser"
 export NAVSIM_EXP_ROOT="${NAVSIM_WORKSPACE}/MeanFuser/exp"
-export OPENSCENE_DATA_ROOT="${NAVSIM_WORKSPACE}/dataset"
+export PYTHONPATH="${NAVSIM_DEVKIT_ROOT}:${PYTHONPATH}"
+export OPENSCENE_DATA_ROOT="/data/xinyao/navsim_workspace/dataset"
 export NUPLAN_MAPS_ROOT="$OPENSCENE_DATA_ROOT/maps"
 export NAVSIM_CACHE_ROOT="${NAVSIM_WORKSPACE}/cache"
 
 split=navtest
 
-checkpoint_path=exp/meanfuser_checkpoints/meanfuser_pdms_89.0.ckpt
-output_dir=exp/meanfuser_checkpoints/meanfuser_pdms_89.0_eval/
+checkpoint_path=${NAVSIM_EXP_ROOT}/meanfuser_pdms_89.0.ckpt
+output_dir=${NAVSIM_EXP_ROOT}/meanfuser_pdms_89.0_eval/
 
 python ${NAVSIM_DEVKIT_ROOT}/navsim/planning/script/run_pdm_score_gpu_v1.py \
     agent=meanfuser_agent \
