@@ -40,6 +40,16 @@ def _default_output_root(workspace: Path) -> Path:
     return workspace / "MeanFuser" / "exp" / "meanfuser_pdms_my_train"
 
 
+def _default_python_exe() -> Path:
+    # The evaluation subprocess needs the meanfuser conda env (hydra,
+    # pytorch_lightning, etc.). Prefer it so the script works even when launched
+    # from the base environment; fall back to the current interpreter otherwise.
+    meanfuser_python = Path("/data/zhaomy/conda_env/meanfuser/bin/python")
+    if meanfuser_python.exists():
+        return meanfuser_python
+    return Path(sys.executable)
+
+
 def _escape_hydra_value(value: str) -> str:
     # Hydra override parser treats '=' specially, so file paths that include '='
     # must be escaped exactly as in existing evaluation scripts.
@@ -132,6 +142,7 @@ def _build_eval_command(
     num_nodes: int,
     score_worker: str,
     score_max_workers: int,
+    score_use_process_pool: bool,
 ) -> List[str]:
     escaped_ckpt = _escape_hydra_value(str(ckpt_path))
     escaped_output_dir = _escape_hydra_value(str(eval_output_dir))
@@ -156,6 +167,7 @@ def _build_eval_command(
         f"train_test_split={split}",
         f"worker={score_worker}",
         f"worker.max_workers={score_max_workers}",
+        f"worker.use_process_pool={score_use_process_pool}",
     ]
 
 
@@ -242,6 +254,18 @@ def _prepare_env(workspace: Path) -> dict[str, str]:
     env.setdefault("OMP_NUM_THREADS", "1")
     env.setdefault("MKL_NUM_THREADS", "1")
     env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    # The agent backbone weights are already cached locally; force HuggingFace /
+    # transformers into offline mode so each ckpt run does not waste ~20s on a
+    # failing network HEAD request + retries before falling back to the local file.
+    env.setdefault("HF_HUB_OFFLINE", "1")
+    env.setdefault("TRANSFORMERS_OFFLINE", "1")
+    # The `navsim` package is not pip-installed; it lives under MeanFuser/. When
+    # the eval script is launched via an absolute path, sys.path[0] becomes the
+    # script's directory (not the cwd), so `import navsim` fails. Prepend the
+    # MeanFuser dir to PYTHONPATH so the subprocess can always import it.
+    devkit_root = str(workspace / "MeanFuser")
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = devkit_root + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
     return env
 
 
@@ -269,19 +293,37 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--python-exe",
         type=Path,
-        default=Path(sys.executable),
-        help="Python executable used to run evaluation script.",
+        default=_default_python_exe(),
+        help="Python executable used to run evaluation script. "
+        "Defaults to the meanfuser conda env python if it exists, otherwise sys.executable.",
     )
     parser.add_argument("--split", default="navtest", choices=["navtest", "navtrain", "trainval", "test"])
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--num-workers", type=int, default=2)
-    parser.add_argument("--prefetch-factor", type=int, default=1)
+    # NOTE: The following defaults are tuned for pure throughput speed-up and do
+    # NOT change PDMS numerical results:
+    #   - batch-size / num-workers / prefetch-factor / devices / score-max-workers
+    #     only affect how fast inference & scoring run, not per-token outputs.
+    #   - precision is intentionally kept at "16-mixed" to remain bit-compatible
+    #     with previously produced scores. Do NOT switch to bf16/fp32 if you need
+    #     to reproduce earlier numbers exactly.
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--prefetch-factor", type=int, default=4)
     parser.add_argument("--precision", default="16-mixed")
     parser.add_argument("--strategy", default="ddp")
     parser.add_argument("--devices", type=int, default=4)
     parser.add_argument("--num-nodes", type=int, default=1)
     parser.add_argument("--score-worker", default="single_machine_thread_pool")
-    parser.add_argument("--score-max-workers", type=int, default=8)
+    parser.add_argument("--score-max-workers", type=int, default=64)
+    # PDM scoring is CPU-bound pure-Python work. The default ThreadPoolExecutor is
+    # GIL-bound (only ~1-2 cores used regardless of max_workers), which is the main
+    # evaluation bottleneck. Use a ProcessPoolExecutor for true parallelism across
+    # the machine's many cores. This does NOT change per-token PDMS results.
+    parser.add_argument(
+        "--score-thread-pool",
+        action="store_true",
+        help="Use the GIL-bound ThreadPoolExecutor for scoring instead of the default "
+        "ProcessPoolExecutor. Slower; only for debugging.",
+    )
     parser.add_argument(
         "--max-ckpts",
         type=int,
@@ -384,6 +426,7 @@ def main() -> int:
             num_nodes=args.num_nodes,
             score_worker=args.score_worker,
             score_max_workers=args.score_max_workers,
+            score_use_process_pool=not args.score_thread_pool,
         )
 
         start = dt.datetime.now()
