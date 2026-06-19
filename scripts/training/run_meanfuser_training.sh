@@ -19,10 +19,10 @@ export PATH="${CONDA_ENV_ROOT}/bin:${PATH}"
 export OPENSCENE_DATA_ROOT="/data/xinyao/navsim_workspace/dataset"
 export NUPLAN_MAPS_ROOT="$OPENSCENE_DATA_ROOT/maps"
 export NAVSIM_CACHE_ROOT="${NAVSIM_WORKSPACE}/cache"
-export CUDA_VISIBLE_DEVICES="0,1,2,3"
+export CUDA_VISIBLE_DEVICES="4,5,6,7"
 
 experiment_project="meanfuser_training"
-experiment_name="meanfuser_training_use_imf_boundary_v"
+experiment_name="agent_detection_auxiliary_supervision"
 output_dir=${NAVSIM_EXP_ROOT}/${experiment_project}/${experiment_name}
 
 
@@ -52,7 +52,6 @@ mkdir -p "${output_dir}"
     +agent.config.backbone_wd=0.1 \
     agent.config.num_proposals=8 \
     +agent.config.num_sample_steps=1 \
-    +agent.config.use_imf_boundary_v=True \
     +agent.config.tf_d_model=128 \
     agent.config.trajectory_sampling.time_horizon=4 \
     agent.config.trajectory_sampling.interval_length=0.5 \

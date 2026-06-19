@@ -29,10 +29,16 @@ class SimpleDiffusionTransformer(nn.Module):
         super().__init__()
 
         # 1. use TransformerDecoder
-        self.blocks = nn.ModuleList([nn.TransformerDecoder(
-            nn.TransformerDecoderLayer(d_model, nhead, d_ffn,dropout=0.0, batch_first=True), 
-            dp_nlayers
-        )])
+        self.blocks = nn.ModuleList(
+            [
+                nn.TransformerDecoder(
+                    nn.TransformerDecoderLayer(
+                        d_model, nhead, d_ffn, dropout=0.0, batch_first=True
+                    ),
+                    dp_nlayers,
+                )
+            ]
+        )
 
         self.input_emb = nn.Linear(input_dim, d_model)
         self.time_t_emb = SinusoidalPosEmb(d_model)
@@ -41,22 +47,24 @@ class SimpleDiffusionTransformer(nn.Module):
 
         self.ln_f = nn.LayerNorm(d_model)
         self.output_emb = nn.Linear(d_model, input_dim)
-        
+
         self.cond_pos_emb = nn.Parameter(torch.zeros(1, token_len, d_model))
         self.pos_emb = nn.Parameter(torch.zeros(1, 1, d_model))
         self.apply(self._init_weights)
 
     def _init_weights(self, module):
-        ignore_types = (nn.Dropout,
-                        SinusoidalPosEmb,
-                        nn.TransformerEncoderLayer,
-                        nn.TransformerDecoderLayer,
-                        nn.TransformerEncoder,
-                        nn.TransformerDecoder,
-                        # nn.ModuleList,
-                        nn.SiLU,
-                        nn.Mish,
-                        nn.Sequential)
+        ignore_types = (
+            nn.Dropout,
+            SinusoidalPosEmb,
+            nn.TransformerEncoderLayer,
+            nn.TransformerDecoderLayer,
+            nn.TransformerEncoder,
+            nn.TransformerDecoder,
+            # nn.ModuleList,
+            nn.SiLU,
+            nn.Mish,
+            nn.Sequential,
+        )
         if isinstance(module, (nn.Linear, nn.Embedding)):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
             if isinstance(module, nn.Linear) and module.bias is not None:
@@ -66,13 +74,17 @@ class SimpleDiffusionTransformer(nn.Module):
                 self._init_weights(submodule)
         elif isinstance(module, nn.MultiheadAttention):
             weight_names = [
-                'in_proj_weight', 'q_proj_weight', 'k_proj_weight', 'v_proj_weight']
+                "in_proj_weight",
+                "q_proj_weight",
+                "k_proj_weight",
+                "v_proj_weight",
+            ]
             for name in weight_names:
                 weight = getattr(module, name)
                 if weight is not None:
                     torch.nn.init.normal_(weight, mean=0.0, std=0.02)
 
-            bias_names = ['in_proj_bias', 'bias_k', 'bias_v']
+            bias_names = ["in_proj_bias", "bias_k", "bias_v"]
             for name in bias_names:
                 bias = getattr(module, name)
                 if bias is not None:
@@ -88,14 +100,15 @@ class SimpleDiffusionTransformer(nn.Module):
         else:
             raise RuntimeError("Unaccounted module {}".format(module))
 
-    def forward(self,
-                sample,
-                time_r,
-                time_t,
-                bev_query=None, 
-                context_query=None,
-                training=True,
-                ):
+    def forward(
+        self,
+        sample,
+        time_r,
+        time_t,
+        bev_query=None,
+        context_query=None,
+        training=True,
+    ):
         B, HORIZON, DIM = sample.shape
         sample = sample.view(B, -1).float()
         input_emb = self.input_emb(sample)
@@ -104,8 +117,12 @@ class SimpleDiffusionTransformer(nn.Module):
         timesteps_r = time_r
 
         if not torch.is_tensor(timesteps_t):
-            timesteps_t = torch.tensor([timesteps_t], dtype=torch.long, device=sample.device)
-            timesteps_r = torch.tensor([timesteps_r], dtype=torch.long, device=sample.device)
+            timesteps_t = torch.tensor(
+                [timesteps_t], dtype=torch.long, device=sample.device
+            )
+            timesteps_r = torch.tensor(
+                [timesteps_r], dtype=torch.long, device=sample.device
+            )
         elif torch.is_tensor(timesteps_t) and len(timesteps_t.shape) == 0:
             timesteps_t = timesteps_t[None].to(sample.device)
             timesteps_r = timesteps_r[None].to(sample.device)
@@ -115,24 +132,28 @@ class SimpleDiffusionTransformer(nn.Module):
 
         time_t_emb = self.time_t_emb(timesteps_t).unsqueeze(1)
         time_r_emb = self.time_r_emb(timesteps_t - timesteps_r).unsqueeze(1)
-
+        # r < t
         time_emb = time_t_emb + time_r_emb
         # time_emb = torch.cat([time_t_emb, time_r_emb], dim=1)
-        
+
         cond_embeddings = time_emb
         if bev_query is not None:
             cond_embeddings = torch.cat([time_emb, bev_query], dim=1)
         if context_query is not None:
             cond_embeddings = torch.cat([cond_embeddings, context_query], dim=1)
-        
-        position_embeddings = self.cond_pos_emb[:, :cond_embeddings.shape[1], :]  # each position maps to a (learnable) vector
+
+        position_embeddings = self.cond_pos_emb[
+            :, : cond_embeddings.shape[1], :
+        ]  # each position maps to a (learnable) vector
         c = cond_embeddings + position_embeddings
 
         # decoder
         token_embeddings = input_emb.unsqueeze(1)
-        position_embeddings = self.pos_emb[:, :token_embeddings.shape[1], :]  # each position maps to a (learnable) vector
+        position_embeddings = self.pos_emb[
+            :, : token_embeddings.shape[1], :
+        ]  # each position maps to a (learnable) vector
         x = token_embeddings + position_embeddings
-        
+
         down_latents = []
         for block in self.blocks:
             if isinstance(block, nn.MultiheadAttention):
@@ -142,16 +163,34 @@ class SimpleDiffusionTransformer(nn.Module):
             else:
                 raise ValueError(f"Unknown block type: {type(block)}")
             down_latents.append(x)
-        
+
         x = self.ln_f(x)
         x = self.output_emb(x)
         velocity_pred = x.squeeze(1).view(B, HORIZON, DIM)
 
         if training:
-            up_features_tensor = torch.stack([f.flatten(1) for f in down_latents], dim=0)
+            up_features_tensor = torch.stack(
+                [f.flatten(1) for f in down_latents], dim=0
+            )
             return velocity_pred, up_features_tensor
         else:
             return velocity_pred
+
+
+class AgentHead(nn.Module):
+    def __init__(self, d_model):
+        super().__init__()
+        self._mlp_states = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.ReLU(inplace=True),
+            nn.Linear(d_model, BoundingBox2DIndex.size()),
+        )
+        self._mlp_label = nn.Linear(d_model, 1)
+
+    def forward(self, context_query: torch.Tensor) -> Dict[str, torch.Tensor]:
+        agent_states = self._mlp_states(context_query)
+        agent_labels = self._mlp_label(context_query).squeeze(-1)
+        return {"agent_states": agent_states, "agent_labels": agent_labels}
 
 
 class SemanticMapHead(nn.Module):
@@ -190,8 +229,10 @@ class SemanticMapHead(nn.Module):
     def forward(self, bev_feature, targets):
         # bev_feature [8, 64, 64, 64]
         bev_semantic_map = self._bev_semantic_head(bev_feature)
-        #pred_bev_semantic_map [8, 7, 128, 256] 7是BEV 语义类别数
+        # pred_bev_semantic_map [8, 7, 128, 256] 7是BEV 语义类别数
         # compute loss
-        bev_semantic_loss = F.cross_entropy(bev_semantic_map, targets["bev_semantic_map"].long())
-        #targets["bev_semantic_map"]        [8, 128, 256]
+        bev_semantic_loss = F.cross_entropy(
+            bev_semantic_map, targets["bev_semantic_map"].long()
+        )
+        # targets["bev_semantic_map"]        [8, 128, 256]
         return bev_semantic_loss, bev_semantic_map
