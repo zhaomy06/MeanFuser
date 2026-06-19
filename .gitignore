@@ -1,3 +1,6 @@
 **__pycache__
 *.egg-info
-exp/
+exp/**
+!exp/**/
+!exp/**/hydra/
+!exp/**/hydra/**
