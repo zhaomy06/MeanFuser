@@ -121,7 +121,12 @@ class MeanfuserConfig:
     bev_semantic_loss_weight: float = 1.0
     meanflow_loss_weight: float = 7.0
     arm_loss_weight: float = 2.0
-    agent_trajectory_weight: float = 0.5
+    agent_trajectory_weight: float = 0.2
+    agent_supervision_mode: str = "near_front"
+    agent_supervision_radius: float = 30.0
+    agent_front_x_min: float = -5.0
+    agent_front_y_abs: float = 12.0
+    agent_min_valid_steps: int = 3
     negative_loss_weight: float = 1.5
 
     # BEV mapping

@@ -330,7 +330,8 @@ def _agent_trajectory_loss(
     gt_step_valid = targets["agent_trajectory_labels"]
     pred_trajectories_xy = predictions["agent_trajectories_xy"]
 
-    agent_valid = gt_agent_valid
+    valid_steps = gt_step_valid.sum(dim=-1)
+    selected_agent = torch.logical_and(gt_agent_valid, valid_steps >= config.agent_min_valid_steps)
     if config.latent:
         rad_to_ego = torch.arctan2(
             gt_states[..., BoundingBox2DIndex.Y],
@@ -340,9 +341,24 @@ def _agent_trajectory_loss(
             -config.latent_rad_thresh <= rad_to_ego,
             rad_to_ego <= config.latent_rad_thresh,
         )
-        agent_valid = torch.logical_and(in_latent_rad_thresh, agent_valid)
+        selected_agent = torch.logical_and(in_latent_rad_thresh, selected_agent)
 
-    valid_mask = torch.logical_and(gt_step_valid, agent_valid[..., None]).unsqueeze(-1)
+    if config.agent_supervision_mode == "all":
+        pass
+    elif config.agent_supervision_mode == "near_front":
+        agent_x = gt_states[..., BoundingBox2DIndex.X]
+        agent_y = gt_states[..., BoundingBox2DIndex.Y]
+        current_distance = torch.linalg.norm(gt_states[..., BoundingBox2DIndex.POINT], dim=-1)
+        near_mask = current_distance <= config.agent_supervision_radius
+        front_mask = torch.logical_and(
+            agent_x >= config.agent_front_x_min,
+            agent_y.abs() <= config.agent_front_y_abs,
+        )
+        selected_agent = selected_agent & near_mask & front_mask
+    else:
+        raise ValueError(f"Unsupported agent supervision mode: {config.agent_supervision_mode}")
+
+    valid_mask = torch.logical_and(gt_step_valid, selected_agent[..., None]).unsqueeze(-1)
     valid_count = valid_mask.sum() * gt_trajectories_xy.shape[-1]
     if valid_count == 0:
         return pred_trajectories_xy.sum() * 0.0
