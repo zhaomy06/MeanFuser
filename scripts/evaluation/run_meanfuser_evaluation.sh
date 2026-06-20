@@ -22,6 +22,6 @@ python ${NAVSIM_DEVKIT_ROOT}/navsim/planning/script/run_pdm_score_gpu_v1.py \
     agent.config.noise_type=multi_gaussian \
     trainer.params.precision=32 \
     output_dir=${output_dir} \
-    cache_path=${NAVSIM_CACHE_ROOT}/trainval_v1_cache \
+    cache_path=${NAVSIM_CACHE_ROOT}/traintest_v1_agent_future_cache \
     metric_cache_path=${NAVSIM_CACHE_ROOT}/${split}_v1_metric_cache \
     train_test_split=${split}

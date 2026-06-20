@@ -121,8 +121,7 @@ class MeanfuserConfig:
     bev_semantic_loss_weight: float = 1.0
     meanflow_loss_weight: float = 7.0
     arm_loss_weight: float = 2.0
-    agent_class_weight: float = 0.5
-    agent_box_weight: float = 0.5
+    agent_trajectory_weight: float = 0.5
     negative_loss_weight: float = 1.5
 
     # BEV mapping

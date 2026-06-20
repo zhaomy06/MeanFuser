@@ -6,7 +6,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 from timm.models.vision_transformer import Attention, Mlp
-from navsim.agents.meanfuser.utils import BoundingBox2DIndex
 
 
 class SinusoidalPosEmb(nn.Module):
@@ -177,20 +176,20 @@ class SimpleDiffusionTransformer(nn.Module):
             return velocity_pred
 
 
-class AgentHead(nn.Module):
-    def __init__(self, d_model):
+class AgentTrajectoryHead(nn.Module):
+    def __init__(self, d_model: int, horizon: int = 8):
         super().__init__()
-        self._mlp_states = nn.Sequential(
+        self._horizon = horizon
+        self._mlp_trajectory = nn.Sequential(
             nn.Linear(d_model, d_model),
             nn.ReLU(inplace=True),
-            nn.Linear(d_model, BoundingBox2DIndex.size()),
+            nn.Linear(d_model, horizon * 2),
         )
-        self._mlp_label = nn.Linear(d_model, 1)
 
     def forward(self, context_query: torch.Tensor) -> Dict[str, torch.Tensor]:
-        agent_states = self._mlp_states(context_query)
-        agent_labels = self._mlp_label(context_query).squeeze(-1)
-        return {"agent_states": agent_states, "agent_labels": agent_labels}
+        batch_size, num_agents, _ = context_query.shape
+        agent_trajectories_xy = self._mlp_trajectory(context_query).view(batch_size, num_agents, self._horizon, 2)
+        return {"agent_trajectories_xy": agent_trajectories_xy}
 
 
 class SemanticMapHead(nn.Module):

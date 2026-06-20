@@ -22,7 +22,7 @@ export NAVSIM_CACHE_ROOT="${NAVSIM_WORKSPACE}/cache"
 export CUDA_VISIBLE_DEVICES="4,5,6,7"
 
 experiment_project="meanfuser_training"
-experiment_name="agent_detection_auxiliary_supervision"
+experiment_name="agent_future_trajectory_auxiliary_supervision"
 output_dir=${NAVSIM_EXP_ROOT}/${experiment_project}/${experiment_name}
 
 
@@ -57,7 +57,7 @@ mkdir -p "${output_dir}"
     agent.config.trajectory_sampling.interval_length=0.5 \
     agent.config.noise_type=multi_gaussian \
     agent.lr=${lr} \
-    cache_path=${NAVSIM_CACHE_ROOT}/trainval_v1_cache \
+    cache_path=${NAVSIM_CACHE_ROOT}/trainval_v1_agent_future_cache \
     use_cache_without_dataset=True \
     force_cache_computation=False \
     output_dir=${output_dir}

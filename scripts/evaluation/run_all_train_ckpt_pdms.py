@@ -8,7 +8,8 @@ average PDMS score from the generated CSV file.
 Outputs are stored under:
   MeanFuser/exp/meanfuser_pdms_my_train/<run_name>_all_ckpt_pdms/
 
-Generated files:
+Generated files are refreshed after each checkpoint finishes, so partial results
+can be inspected while the batch is still running:
   - per-checkpoint evaluation folder and logs
   - summary CSV:    all_ckpt_pdms_summary.csv
   - summary table:  all_ckpt_pdms_summary.md
@@ -143,6 +144,7 @@ def _build_eval_command(
     score_worker: str,
     score_max_workers: int,
     score_use_process_pool: bool,
+    cache_name: str,
 ) -> List[str]:
     escaped_ckpt = _escape_hydra_value(str(ckpt_path))
     escaped_output_dir = _escape_hydra_value(str(eval_output_dir))
@@ -162,7 +164,7 @@ def _build_eval_command(
         f"+trainer.params.devices={devices}",
         f"trainer.params.num_nodes={num_nodes}",
         f"output_dir={escaped_output_dir}",
-        f"cache_path={navsim_cache_root / 'traintest_v1_cache'}",
+        f"cache_path={navsim_cache_root / cache_name}",
         f"metric_cache_path={navsim_cache_root / f'{split}_v1_metric_cache'}",
         f"train_test_split={split}",
         f"worker={score_worker}",
@@ -240,6 +242,11 @@ def _write_summary_md(path: Path, results: List[EvalResult]) -> None:
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def _write_summary_files(summary_csv: Path, summary_md: Path, results: List[EvalResult]) -> None:
+    _write_summary_csv(summary_csv, results)
+    _write_summary_md(summary_md, results)
+
+
 def _prepare_env(workspace: Path) -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("HYDRA_FULL_ERROR", "1")
@@ -314,6 +321,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--num-nodes", type=int, default=1)
     parser.add_argument("--score-worker", default="single_machine_thread_pool")
     parser.add_argument("--score-max-workers", type=int, default=64)
+    parser.add_argument("--cache-name", default="traintest_v1_agent_future_cache")
     # PDM scoring is CPU-bound pure-Python work. The default ThreadPoolExecutor is
     # GIL-bound (only ~1-2 cores used regardless of max_workers), which is the main
     # evaluation bottleneck. Use a ProcessPoolExecutor for true parallelism across
@@ -370,6 +378,8 @@ def main() -> int:
     batch_name = f"{train_dir.name}_all_ckpt_pdms"
     batch_output_root = output_root / batch_name
     batch_output_root.mkdir(parents=True, exist_ok=True)
+    summary_csv = batch_output_root / "all_ckpt_pdms_summary.csv"
+    summary_md = batch_output_root / "all_ckpt_pdms_summary.md"
 
     print("=" * 100)
     print(f"Train dir:   {train_dir}")
@@ -379,6 +389,11 @@ def main() -> int:
     print("=" * 100)
 
     results: List[EvalResult] = []
+    _write_summary_files(summary_csv, summary_md, results)
+
+    def record_result(result: EvalResult) -> None:
+        results.append(result)
+        _write_summary_files(summary_csv, summary_md, results)
 
     for idx, ckpt in enumerate(ckpts, start=1):
         ckpt_stem = ckpt.stem
@@ -390,7 +405,7 @@ def main() -> int:
         if args.skip_existing and existing_csv is not None:
             try:
                 avg_valid, avg_score, succ, fail = _read_average_row(existing_csv)
-                results.append(
+                record_result(
                     EvalResult(
                         ckpt_path=ckpt,
                         ckpt_name=ckpt.name,
@@ -427,6 +442,7 @@ def main() -> int:
             score_worker=args.score_worker,
             score_max_workers=args.score_max_workers,
             score_use_process_pool=not args.score_thread_pool,
+            cache_name=args.cache_name,
         )
 
         start = dt.datetime.now()
@@ -449,7 +465,7 @@ def main() -> int:
         newest_csv = _find_latest_csv(eval_output_dir)
 
         if proc.returncode != 0:
-            results.append(
+            record_result(
                 EvalResult(
                     ckpt_path=ckpt,
                     ckpt_name=ckpt.name,
@@ -468,7 +484,7 @@ def main() -> int:
             continue
 
         if newest_csv is None:
-            results.append(
+            record_result(
                 EvalResult(
                     ckpt_path=ckpt,
                     ckpt_name=ckpt.name,
@@ -488,7 +504,7 @@ def main() -> int:
 
         try:
             avg_valid, avg_score, succ, fail = _read_average_row(newest_csv)
-            results.append(
+            record_result(
                 EvalResult(
                     ckpt_path=ckpt,
                     ckpt_name=ckpt.name,
@@ -509,7 +525,7 @@ def main() -> int:
                 f"success={succ}, failed={fail}, elapsed={elapsed}"
             )
         except Exception as exc:
-            results.append(
+            record_result(
                 EvalResult(
                     ckpt_path=ckpt,
                     ckpt_name=ckpt.name,
@@ -526,11 +542,7 @@ def main() -> int:
             )
             print(f"  WARNING parse failed: {exc}")
 
-    summary_csv = batch_output_root / "all_ckpt_pdms_summary.csv"
-    summary_md = batch_output_root / "all_ckpt_pdms_summary.md"
-
-    _write_summary_csv(summary_csv, results)
-    _write_summary_md(summary_md, results)
+    _write_summary_files(summary_csv, summary_md, results)
 
     ok_scores = [r.average_score for r in results if r.status in {"ok", "skipped_existing"} and r.average_score is not None]
     print("\n" + "=" * 100)

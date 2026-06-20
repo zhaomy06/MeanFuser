@@ -8,7 +8,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.backends.cuda import sdp_kernel
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from scipy.optimize import linear_sum_assignment
 
 # from torch.nn.attention import sdpa_kernel as sdp_kernel
 
@@ -16,7 +15,7 @@ from navsim.agents.meanfuser.meanfuser_config import MeanfuserConfig
 from navsim.agents.meanfuser.utils import cumsum_traj, diff_traj
 from navsim.agents.meanfuser.utils import HORIZON, ACTION_DIM_DELTA, ACTION_DIM_ORI
 from navsim.agents.meanfuser.utils import BoundingBox2DIndex
-from navsim.agents.meanfuser.modules import SimpleDiffusionTransformer, SemanticMapHead, AgentHead
+from navsim.agents.meanfuser.modules import SimpleDiffusionTransformer, SemanticMapHead, AgentTrajectoryHead
 from navsim.agents.meanfuser.meanfuser_backbone import ResNetBackbone
 from navsim.agents.meanfuser.arm_model import ARMModel
 
@@ -322,78 +321,34 @@ class MeanFlowHead(nn.Module):
         return result
 
 
-def _agent_loss(targets: Dict[str, torch.Tensor], predictions: Dict[str, torch.Tensor], config: MeanfuserConfig):
-    gt_states, gt_valid = targets["agent_states"], targets["agent_labels"]
-    pred_states, pred_logits = predictions["agent_states"], predictions["agent_labels"]
+def _agent_trajectory_loss(
+    targets: Dict[str, torch.Tensor], predictions: Dict[str, torch.Tensor], config: MeanfuserConfig
+) -> torch.Tensor:
+    gt_states = targets["agent_states"]
+    gt_agent_valid = targets["agent_labels"]
+    gt_trajectories_xy = targets["agent_trajectories"][..., :2]
+    gt_step_valid = targets["agent_trajectory_labels"]
+    pred_trajectories_xy = predictions["agent_trajectories_xy"]
 
+    agent_valid = gt_agent_valid
     if config.latent:
         rad_to_ego = torch.arctan2(
             gt_states[..., BoundingBox2DIndex.Y],
             gt_states[..., BoundingBox2DIndex.X],
         )
-
         in_latent_rad_thresh = torch.logical_and(
             -config.latent_rad_thresh <= rad_to_ego,
             rad_to_ego <= config.latent_rad_thresh,
         )
-        gt_valid = torch.logical_and(in_latent_rad_thresh, gt_valid)
+        agent_valid = torch.logical_and(in_latent_rad_thresh, agent_valid)
 
-    batch_dim = pred_states.shape[0]
-    num_gt_instances = gt_valid.sum()
-    num_gt_instances = num_gt_instances if num_gt_instances > 0 else num_gt_instances + 1
+    valid_mask = torch.logical_and(gt_step_valid, agent_valid[..., None]).unsqueeze(-1)
+    valid_count = valid_mask.sum() * gt_trajectories_xy.shape[-1]
+    if valid_count == 0:
+        return pred_trajectories_xy.sum() * 0.0
 
-    ce_cost = _get_ce_cost(gt_valid, pred_logits)
-    l1_cost = _get_l1_cost(gt_states, pred_states, gt_valid)
-
-    cost = config.agent_class_weight * ce_cost + config.agent_box_weight * l1_cost
-    cost = cost.cpu()
-
-    indices = [linear_sum_assignment(c) for c in cost]
-    matching = [(torch.as_tensor(i, dtype=torch.int64), torch.as_tensor(j, dtype=torch.int64)) for i, j in indices]
-    idx = _get_src_permutation_idx(matching)
-
-    pred_states_idx = pred_states[idx]
-    gt_states_idx = torch.cat([t[i] for t, (_, i) in zip(gt_states, indices)], dim=0)
-
-    pred_valid_idx = pred_logits[idx]
-    gt_valid_idx = torch.cat([t[i] for t, (_, i) in zip(gt_valid, indices)], dim=0).float()
-
-    l1_loss = F.l1_loss(pred_states_idx, gt_states_idx, reduction="none")
-    l1_loss = l1_loss.sum(-1) * gt_valid_idx
-    l1_loss = l1_loss.view(batch_dim, -1).sum() / num_gt_instances
-
-    ce_loss = F.binary_cross_entropy_with_logits(pred_valid_idx, gt_valid_idx, reduction="none")
-    ce_loss = ce_loss.view(batch_dim, -1).mean()
-
-    return ce_loss, l1_loss
-
-
-@torch.no_grad()
-def _get_ce_cost(gt_valid: torch.Tensor, pred_logits: torch.Tensor) -> torch.Tensor:
-    gt_valid_expanded = gt_valid[:, :, None].detach().float()
-    pred_logits_expanded = pred_logits[:, None, :].detach()
-
-    max_val = torch.relu(-pred_logits_expanded)
-    helper_term = max_val + torch.log(torch.exp(-max_val) + torch.exp(-pred_logits_expanded - max_val))
-    ce_cost = (1 - gt_valid_expanded) * pred_logits_expanded + helper_term
-    ce_cost = ce_cost.permute(0, 2, 1)
-
-    return ce_cost
-
-
-@torch.no_grad()
-def _get_l1_cost(gt_states: torch.Tensor, pred_states: torch.Tensor, gt_valid: torch.Tensor) -> torch.Tensor:
-    gt_states_expanded = gt_states[:, :, None, :2].detach()
-    pred_states_expanded = pred_states[:, None, :, :2].detach()
-    l1_cost = gt_valid[..., None].float() * (gt_states_expanded - pred_states_expanded).abs().sum(dim=-1)
-    l1_cost = l1_cost.permute(0, 2, 1)
-    return l1_cost
-
-
-def _get_src_permutation_idx(indices):
-    batch_idx = torch.cat([torch.full_like(src, i) for i, (src, _) in enumerate(indices)])
-    src_idx = torch.cat([src for (src, _) in indices])
-    return batch_idx, src_idx
+    l1_loss = (pred_trajectories_xy - gt_trajectories_xy).abs() * valid_mask.float()
+    return l1_loss.sum() / valid_count.clamp(min=1)
 
 
 class MeanfuserModel(nn.Module):
@@ -434,7 +389,9 @@ class MeanfuserModel(nn.Module):
         self._meanflow_head = MeanFlowHead(config)
         self._semantic_map_head = SemanticMapHead(config)
         self._arm_model_head = ARMModel(config)
-        self._agent_head = AgentHead(config.tf_d_model)
+        self._agent_trajectory_head = AgentTrajectoryHead(
+            config.tf_d_model, horizon=int(config.trajectory_sampling.time_horizon / config.trajectory_sampling.interval_length)
+        )
 
         self.use_beyonddrive = os.environ.get("USE_BEYONDDRIVE", None)
 
@@ -520,7 +477,7 @@ class MeanfuserModel(nn.Module):
 
         meanflow_loss = self._meanflow_head(encoder_output, targets["trajectory"])
         arm_loss = self._arm_model_head.get_arm_loss(predictions, targets)
-        agent_class_loss, agent_box_loss = _agent_loss(targets, predictions, self._config)
+        agent_trajectory_loss = _agent_trajectory_loss(targets, predictions, self._config)
         bev_semantic_loss, bev_semantic_map = self._semantic_map_head(
             encoder_output["bev_feature_upscale"], targets
         )
@@ -541,8 +498,7 @@ class MeanfuserModel(nn.Module):
         loss = (
             self._config.meanflow_loss_weight * meanflow_loss
             + self._config.arm_loss_weight * arm_loss
-            + self._config.agent_class_weight * agent_class_loss
-            + self._config.agent_box_weight * agent_box_loss
+            + self._config.agent_trajectory_weight * agent_trajectory_loss
             + self._config.bev_semantic_loss_weight * bev_semantic_loss
         )
 
@@ -551,8 +507,7 @@ class MeanfuserModel(nn.Module):
                 "loss": loss,
                 "meanflow_loss": self._config.meanflow_loss_weight * meanflow_loss,
                 "arm_loss": self._config.arm_loss_weight * arm_loss,
-                "agent_class_loss": self._config.agent_class_weight * agent_class_loss,
-                "agent_box_loss": self._config.agent_box_weight * agent_box_loss,
+                "agent_trajectory_loss": self._config.agent_trajectory_weight * agent_trajectory_loss,
                 "bev_semantic_loss": self._config.bev_semantic_loss_weight
                 * bev_semantic_loss,
             }
@@ -583,9 +538,8 @@ class MeanfuserModel(nn.Module):
         # prediction["trajectory"]       [8, 8, 3]
         # prediction["diff_trajectory"]  [8, 8, 4]
 
-        agent_output = self._agent_head(encoder_output["context_query"])
+        agent_output = self._agent_trajectory_head(encoder_output["context_query"])
         results.update(agent_output)
-        # prediction["agent_states"]      [8, 30, 5]
-        # prediction["agent_labels"]      [8, 30]
+        # prediction["agent_trajectories_xy"] [8, 30, 8, 2]
 
         return results

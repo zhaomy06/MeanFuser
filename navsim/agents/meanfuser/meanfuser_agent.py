@@ -56,7 +56,11 @@ class MeanfuserAgent(AbstractAgent):
     def initialize(self) -> None:
         """Inherited, see superclass."""
         state_dict: Dict[str, Any] = torch.load(self._checkpoint_path, map_location=torch.device("cpu"))["state_dict"]
-        self.load_state_dict({k.replace("agent.", ""): v for k, v in state_dict.items()}, strict=True)
+        incompatible_keys = self.load_state_dict({k.replace("agent.", ""): v for k, v in state_dict.items()}, strict=False)
+        if incompatible_keys.missing_keys:
+            print(f"Missing keys while loading {self._checkpoint_path}: {incompatible_keys.missing_keys}")
+        if incompatible_keys.unexpected_keys:
+            print(f"Unexpected keys while loading {self._checkpoint_path}: {incompatible_keys.unexpected_keys}")
         print(f"Loaded model from {self._checkpoint_path}")
 
     def get_sensor_config(self) -> SensorConfig:

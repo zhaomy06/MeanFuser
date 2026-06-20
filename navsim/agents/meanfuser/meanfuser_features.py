@@ -15,6 +15,10 @@ from nuplan.common.maps.abstract_map import AbstractMap, SemanticMapLayer, MapOb
 from navsim.common.dataclasses import AgentInput, Scene, Annotations
 from navsim.common.enums import BoundingBoxIndex, LidarIndex
 from navsim.planning.scenario_builder.navsim_scenario_utils import tracked_object_types
+from navsim.planning.simulation.planner.pdm_planner.utils.pdm_geometry_utils import (
+    convert_absolute_to_relative_se2_array,
+    normalize_angle,
+)
 from navsim.planning.training.abstract_feature_target_builder import (
     AbstractFeatureBuilder,
     AbstractTargetBuilder,
@@ -140,17 +144,22 @@ class MFTargetBuilder(AbstractTargetBuilder):
         annotations = scene.frames[frame_idx].annotations
         ego_pose = StateSE2(*scene.frames[frame_idx].ego_status.ego_pose)
 
-        agent_states, agent_labels = self._compute_agent_targets(annotations)
+        agent_states, agent_labels, agent_track_tokens = self._compute_agent_targets(annotations)
+        agent_trajectories, agent_trajectory_labels = self._compute_agent_trajectory_targets(
+            scene, frame_idx, agent_track_tokens, trajectory.shape[0]
+        )
         bev_semantic_map = self._compute_bev_semantic_map(annotations, scene.map_api, ego_pose)
 
         return {
             "trajectory": trajectory,
             "agent_states": agent_states,
             "agent_labels": agent_labels,
+            "agent_trajectories": agent_trajectories,
+            "agent_trajectory_labels": agent_trajectory_labels,
             "bev_semantic_map": bev_semantic_map,
         }
 
-    def _compute_agent_targets(self, annotations: Annotations) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _compute_agent_targets(self, annotations: Annotations) -> Tuple[torch.Tensor, torch.Tensor, List[str]]:
         """
         Extracts 2D agent bounding boxes in ego coordinates
         :param annotations: annotation dataclass
@@ -159,13 +168,14 @@ class MFTargetBuilder(AbstractTargetBuilder):
 
         max_agents = self._config.num_bounding_boxes
         agent_states_list: List[npt.NDArray[np.float32]] = []
+        agent_track_tokens_list: List[str] = []
 
         def _xy_in_lidar(x: float, y: float, config: MeanfuserConfig) -> bool:
             return (config.lidar_min_x <= x <= config.lidar_max_x) and (
                     config.lidar_min_y <= y <= config.lidar_max_y
             )
 
-        for box, name in zip(annotations.boxes, annotations.names):
+        for box, name, track_token in zip(annotations.boxes, annotations.names, annotations.track_tokens):
             box_x, box_y, box_heading, box_length, box_width = (
                 box[BoundingBoxIndex.X],
                 box[BoundingBoxIndex.Y],
@@ -178,12 +188,14 @@ class MFTargetBuilder(AbstractTargetBuilder):
                 agent_states_list.append(
                     np.array([box_x, box_y, box_heading, box_length, box_width], dtype=np.float32)
                 )
+                agent_track_tokens_list.append(track_token)
 
         agents_states_arr = np.array(agent_states_list)
 
         # filter num_instances nearest
         agent_states = np.zeros((max_agents, BoundingBox2DIndex.size()), dtype=np.float32)
         agent_labels = np.zeros(max_agents, dtype=bool)
+        agent_track_tokens = [""] * max_agents
 
         if len(agents_states_arr) > 0:
             distances = np.linalg.norm(agents_states_arr[..., BoundingBox2DIndex.POINT], axis=-1)
@@ -191,10 +203,71 @@ class MFTargetBuilder(AbstractTargetBuilder):
 
             # filter detections
             agents_states_arr = agents_states_arr[argsort]
+            selected_track_tokens = [agent_track_tokens_list[idx] for idx in argsort]
             agent_states[: len(agents_states_arr)] = agents_states_arr
             agent_labels[: len(agents_states_arr)] = True
+            agent_track_tokens[: len(selected_track_tokens)] = selected_track_tokens
 
-        return torch.tensor(agent_states), torch.tensor(agent_labels)
+        return torch.tensor(agent_states), torch.tensor(agent_labels), agent_track_tokens
+
+    def _compute_agent_trajectory_targets(
+        self, scene: Scene, frame_idx: int, agent_track_tokens: List[str], horizon: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Extract future vehicle trajectories in the current ego coordinate frame.
+        """
+
+        max_agents = self._config.num_bounding_boxes
+        agent_trajectories = np.zeros((max_agents, horizon, 3), dtype=np.float32)
+        agent_trajectory_labels = np.zeros((max_agents, horizon), dtype=bool)
+        current_ego_pose = StateSE2(*scene.frames[frame_idx].ego_status.ego_pose)
+
+        def _local_box_to_global_state(box: npt.NDArray[np.float32], ego_pose: StateSE2) -> npt.NDArray[np.float64]:
+            box_x, box_y, box_heading = (
+                box[BoundingBoxIndex.X],
+                box[BoundingBoxIndex.Y],
+                box[BoundingBoxIndex.HEADING],
+            )
+            cos_heading, sin_heading = np.cos(ego_pose.heading), np.sin(ego_pose.heading)
+            global_x = ego_pose.x + box_x * cos_heading - box_y * sin_heading
+            global_y = ego_pose.y + box_x * sin_heading + box_y * cos_heading
+            global_heading = normalize_angle(box_heading + ego_pose.heading)
+            return np.array([global_x, global_y, global_heading], dtype=np.float64)
+
+        for agent_idx, track_token in enumerate(agent_track_tokens):
+            if not track_token:
+                continue
+
+            for future_idx in range(horizon):
+                target_frame_idx = frame_idx + future_idx + 1
+                if target_frame_idx >= len(scene.frames):
+                    break
+
+                future_frame = scene.frames[target_frame_idx]
+                future_annotations = future_frame.annotations
+                future_box_idx = None
+                for idx, (future_track_token, future_name) in enumerate(
+                    zip(future_annotations.track_tokens, future_annotations.names)
+                ):
+                    if future_track_token == track_token and future_name == "vehicle":
+                        future_box_idx = idx
+                        break
+
+                if future_box_idx is None:
+                    continue
+
+                future_ego_pose = StateSE2(*future_frame.ego_status.ego_pose)
+                future_global_state = _local_box_to_global_state(
+                    future_annotations.boxes[future_box_idx], future_ego_pose
+                )
+                future_current_local_state = convert_absolute_to_relative_se2_array(
+                    current_ego_pose, future_global_state[None, :]
+                )[0]
+
+                agent_trajectories[agent_idx, future_idx] = future_current_local_state.astype(np.float32)
+                agent_trajectory_labels[agent_idx, future_idx] = True
+
+        return torch.tensor(agent_trajectories), torch.tensor(agent_trajectory_labels)
 
     def _compute_bev_semantic_map(
             self, annotations: Annotations, map_api: AbstractMap, ego_pose: StateSE2
