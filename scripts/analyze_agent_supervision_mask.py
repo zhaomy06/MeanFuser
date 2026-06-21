@@ -35,12 +35,13 @@ class MaskStats:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Analyze MeanFuser C1 agent supervision mask coverage.")
+    parser = argparse.ArgumentParser(description="Analyze MeanFuser agent supervision mask coverage.")
     parser.add_argument("--cache-path", type=Path, default=DEFAULT_CACHE_PATH)
-    parser.add_argument("--mode", default="near_front", choices=["all", "near_front"])
+    parser.add_argument("--mode", default="near_front", choices=["all", "near_front", "near_interaction"])
     parser.add_argument("--radius", type=float, default=30.0)
     parser.add_argument("--front-x-min", type=float, default=-5.0)
     parser.add_argument("--front-y-abs", type=float, default=12.0)
+    parser.add_argument("--interaction-distance", type=float, default=8.0)
     parser.add_argument("--min-valid-steps", type=int, default=3)
     parser.add_argument("--latent", action="store_true", help="Also apply the latent camera-view angular filter.")
     parser.add_argument("--latent-rad-thresh", type=float, default=4 * torch.pi / 9)
@@ -88,6 +89,19 @@ def compute_selected_agent_mask(targets: Dict[str, torch.Tensor], config: Meanfu
             agent_y.abs() <= config.agent_front_y_abs,
         )
         selected_agent = selected_agent & near_mask & front_mask
+    elif config.agent_supervision_mode == "near_interaction":
+        ego_xy = targets["trajectory"][..., :2]
+        agent_future_xy = targets["agent_trajectories"][..., :2]
+        current_distance = torch.linalg.norm(gt_states[..., BoundingBox2DIndex.POINT], dim=-1)
+        near_mask = current_distance <= config.agent_supervision_radius
+        if ego_xy.dim() == 2:
+            future_distance = torch.linalg.norm(ego_xy[None, :, :] - agent_future_xy, dim=-1)
+        else:
+            future_distance = torch.linalg.norm(ego_xy[:, None, :, :] - agent_future_xy, dim=-1)
+        future_distance = future_distance.masked_fill(~gt_step_valid, 1e6)
+        min_future_distance = future_distance.amin(dim=-1)
+        interaction_mask = min_future_distance <= config.agent_interaction_distance
+        selected_agent = selected_agent & near_mask & interaction_mask
     else:
         raise ValueError(f"Unsupported agent supervision mode: {config.agent_supervision_mode}")
 
@@ -105,6 +119,7 @@ def main() -> int:
     config.agent_supervision_radius = args.radius
     config.agent_front_x_min = args.front_x_min
     config.agent_front_y_abs = args.front_y_abs
+    config.agent_interaction_distance = args.interaction_distance
     config.agent_min_valid_steps = args.min_valid_steps
     config.latent = args.latent
     config.latent_rad_thresh = args.latent_rad_thresh
@@ -112,7 +127,7 @@ def main() -> int:
     stats = MaskStats()
 
     progress_total = args.max_samples if args.max_samples > 0 else None
-    for target_path in tqdm(iter_target_paths(args.cache_path, args.max_samples), total=progress_total, desc="Analyzing C1 agent mask"):
+    for target_path in tqdm(iter_target_paths(args.cache_path, args.max_samples), total=progress_total, desc="Analyzing agent mask"):
         targets = load_feature_target_from_pickle(target_path)
         selected_agent, valid_agent = compute_selected_agent_mask(targets, config)
 
@@ -144,6 +159,7 @@ def main() -> int:
     print(f"radius: {config.agent_supervision_radius}")
     print(f"front_x_min: {config.agent_front_x_min}")
     print(f"front_y_abs: {config.agent_front_y_abs}")
+    print(f"interaction_distance: {config.agent_interaction_distance}")
     print(f"min_valid_steps: {config.agent_min_valid_steps}")
     print(f"latent_filter: {config.latent}")
     print("=" * 80)

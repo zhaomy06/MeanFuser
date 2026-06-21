@@ -355,6 +355,15 @@ def _agent_trajectory_loss(
             agent_y.abs() <= config.agent_front_y_abs,
         )
         selected_agent = selected_agent & near_mask & front_mask
+    elif config.agent_supervision_mode == "near_interaction":
+        ego_xy = targets["trajectory"][..., :2]
+        current_distance = torch.linalg.norm(gt_states[..., BoundingBox2DIndex.POINT], dim=-1)
+        near_mask = current_distance <= config.agent_supervision_radius
+        future_distance = torch.linalg.norm(ego_xy[:, None, :, :] - gt_trajectories_xy, dim=-1)
+        future_distance = future_distance.masked_fill(~gt_step_valid, 1e6)
+        min_future_distance = future_distance.amin(dim=-1)
+        interaction_mask = min_future_distance <= config.agent_interaction_distance
+        selected_agent = selected_agent & near_mask & interaction_mask
     else:
         raise ValueError(f"Unsupported agent supervision mode: {config.agent_supervision_mode}")
 
