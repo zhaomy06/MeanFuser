@@ -76,8 +76,10 @@ class ARMModel(nn.Module):
         arm_loss = self.loss_fn(pred_delta_traj, gt_delta_trajectory)
         return arm_loss
     
-    def forward(self, outputs_dict, encoder_outputs):
+    def forward(self, outputs_dict, encoder_outputs, agent_future_tokens=None):
         context_query = encoder_outputs.get('context_query', None)# [8, 30, 128]
+        if agent_future_tokens is not None:
+            context_query = torch.cat([context_query, agent_future_tokens], dim=1)
         trajectorys = outputs_dict['pred_diff_traj']# [8, 8, 8, 4]
         bs, num_proposals, num_poses, dim = trajectorys.shape
 

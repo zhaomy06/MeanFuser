@@ -15,7 +15,12 @@ from navsim.agents.meanfuser.meanfuser_config import MeanfuserConfig
 from navsim.agents.meanfuser.utils import cumsum_traj, diff_traj
 from navsim.agents.meanfuser.utils import HORIZON, ACTION_DIM_DELTA, ACTION_DIM_ORI
 from navsim.agents.meanfuser.utils import BoundingBox2DIndex
-from navsim.agents.meanfuser.modules import SimpleDiffusionTransformer, SemanticMapHead, AgentTrajectoryHead
+from navsim.agents.meanfuser.modules import (
+    AgentFutureTokenEncoder,
+    AgentTrajectoryHead,
+    SemanticMapHead,
+    SimpleDiffusionTransformer,
+)
 from navsim.agents.meanfuser.meanfuser_backbone import ResNetBackbone
 from navsim.agents.meanfuser.arm_model import ARMModel
 
@@ -376,6 +381,23 @@ def _agent_trajectory_loss(
     return l1_loss.sum() / valid_count.clamp(min=1)
 
 
+def _predicted_agent_future_context_weight(
+    pred_ego_trajectories: torch.Tensor,
+    pred_agent_trajectories_xy: torch.Tensor,
+    config: MeanfuserConfig,
+) -> torch.Tensor:
+    pred_ego_xy = pred_ego_trajectories[..., :2]
+    future_distance = torch.linalg.norm(
+        pred_ego_xy[:, :, None, :, :] - pred_agent_trajectories_xy[:, None, :, :, :],
+        dim=-1,
+    )
+    min_future_distance = future_distance.amin(dim=(1, 3))
+    return torch.sigmoid(
+        (config.agent_future_context_distance - min_future_distance)
+        / config.agent_future_context_temperature
+    )
+
+
 class MeanfuserModel(nn.Module):
     def __init__(self, config: MeanfuserConfig):
         super().__init__()
@@ -417,6 +439,10 @@ class MeanfuserModel(nn.Module):
         self._agent_trajectory_head = AgentTrajectoryHead(
             config.tf_d_model, horizon=int(config.trajectory_sampling.time_horizon / config.trajectory_sampling.interval_length)
         )
+        self._agent_future_token_encoder = AgentFutureTokenEncoder(
+            config.tf_d_model, horizon=int(config.trajectory_sampling.time_horizon / config.trajectory_sampling.interval_length)
+        )
+        self._agent_context_gate = nn.Parameter(torch.tensor(config.agent_future_context_gate_init))
 
         self.use_beyonddrive = os.environ.get("USE_BEYONDDRIVE", None)
 
@@ -558,13 +584,29 @@ class MeanfuserModel(nn.Module):
         # "pred_diff_traj": [8, 8, 8, 4],
         # "pred_trajectorys": [8, 8, 8, 3],
 
-        arm_model_output = self._arm_model_head(trajectorys, encoder_output)
-        results.update(arm_model_output)
-        # prediction["trajectory"]       [8, 8, 3]
-        # prediction["diff_trajectory"]  [8, 8, 4]
-
         agent_output = self._agent_trajectory_head(encoder_output["context_query"])
         results.update(agent_output)
         # prediction["agent_trajectories_xy"] [8, 30, 8, 2]
+
+        agent_future_tokens = None
+        if self._config.use_agent_future_context:
+            agent_weight = _predicted_agent_future_context_weight(
+                trajectorys["pred_trajectorys"],
+                agent_output["agent_trajectories_xy"],
+                self._config,
+            )
+            agent_future_tokens = self._agent_future_token_encoder(
+                agent_output["agent_trajectories_xy"],
+                encoder_output["context_query"],
+                agent_weight,
+            )
+            if self._config.agent_future_context_detach:
+                agent_future_tokens = agent_future_tokens.detach()
+            agent_future_tokens = torch.sigmoid(self._agent_context_gate) * agent_future_tokens
+
+        arm_model_output = self._arm_model_head(trajectorys, encoder_output, agent_future_tokens=agent_future_tokens)
+        results.update(arm_model_output)
+        # prediction["trajectory"]       [8, 8, 3]
+        # prediction["diff_trajectory"]  [8, 8, 4]
 
         return results

@@ -128,6 +128,11 @@ class MeanfuserConfig:
     agent_front_y_abs: float = 12.0
     agent_interaction_distance: float = 8.0
     agent_min_valid_steps: int = 3
+    use_agent_future_context: bool = False
+    agent_future_context_distance: float = 8.0
+    agent_future_context_temperature: float = 2.0
+    agent_future_context_gate_init: float = -2.0
+    agent_future_context_detach: bool = False
     negative_loss_weight: float = 1.5
 
     # BEV mapping
