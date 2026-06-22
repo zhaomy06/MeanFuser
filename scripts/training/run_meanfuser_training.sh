@@ -23,7 +23,7 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 
 experiment_project="meanfuser_training"
 interaction_distance="${INTERACTION_DISTANCE:-8.0}"
-experiment_name="agent_future_trajectory_interaction_arm_context"
+experiment_name="agent_future_trajectory_independent_agent_branch_c2_${interaction_distance}m_detach_memory"
 output_dir=${NAVSIM_EXP_ROOT}/${experiment_project}/${experiment_name}
 
 
@@ -64,7 +64,10 @@ mkdir -p "${output_dir}"
     +agent.config.agent_supervision_radius=30.0 \
     +agent.config.agent_interaction_distance=${interaction_distance} \
     +agent.config.agent_min_valid_steps=3 \
-    +agent.config.use_agent_future_context=True \
+    +agent.config.use_independent_agent_branch=True \
+    +agent.config.agent_aux_layers=3 \
+    +agent.config.agent_detach_memory=True \
+    +agent.config.use_agent_future_context=False \
     +agent.config.agent_future_context_distance=${interaction_distance} \
     +agent.config.agent_future_context_temperature=2.0 \
     +agent.config.agent_future_context_gate_init=-2.0 \

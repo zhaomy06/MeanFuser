@@ -422,6 +422,9 @@ class MeanfuserModel(nn.Module):
         self._query_embedding = nn.Embedding(
             config.num_bounding_boxes + 1, config.tf_d_model
         )
+        self._agent_query_embedding = nn.Embedding(
+            config.num_bounding_boxes, config.tf_d_model
+        )
         self._keyval_embedding = nn.Embedding(64 + 1, config.tf_d_model)
 
         tf_decoder_layer = nn.TransformerDecoderLayer(
@@ -432,6 +435,14 @@ class MeanfuserModel(nn.Module):
             batch_first=True,
         )
         self._tf_decoder = nn.TransformerDecoder(tf_decoder_layer, config.tf_num_layers)
+        agent_decoder_layer = nn.TransformerDecoderLayer(
+            d_model=config.tf_d_model,
+            nhead=config.tf_num_head,
+            dim_feedforward=config.tf_d_ffn,
+            dropout=config.tf_dropout,
+            batch_first=True,
+        )
+        self._agent_tf_decoder = nn.TransformerDecoder(agent_decoder_layer, config.agent_aux_layers)
 
         self._meanflow_head = MeanFlowHead(config)
         self._semantic_map_head = SemanticMapHead(config)
@@ -515,6 +526,13 @@ class MeanfuserModel(nn.Module):
         encoder_output["bev_query"] = cross_bev_feature
         encoder_output["trajectory_query"] = trajectory_query.clone()
         encoder_output["context_query"] = context_query.clone()
+
+        if self._config.use_independent_agent_branch:
+            agent_mem = keyval.detach() if self._config.agent_detach_memory else keyval
+            agent_query = self._agent_query_embedding.weight[None, ...].repeat(batch_size, 1, 1)
+            agent_query = self._agent_tf_decoder(agent_query, agent_mem)
+            encoder_output["agent_query"] = agent_query.clone()
+
         return encoder_output
         # encoder_output["bev_feature_upscale"]  [8, 64, 64, 64]  给 BEV semantic loss 用
         # encoder_output["status_query"]         [8, 1, 128]
@@ -584,7 +602,12 @@ class MeanfuserModel(nn.Module):
         # "pred_diff_traj": [8, 8, 8, 4],
         # "pred_trajectorys": [8, 8, 8, 3],
 
-        agent_output = self._agent_trajectory_head(encoder_output["context_query"])
+        agent_head_input = (
+            encoder_output["agent_query"]
+            if self._config.use_independent_agent_branch
+            else encoder_output["context_query"]
+        )
+        agent_output = self._agent_trajectory_head(agent_head_input)
         results.update(agent_output)
         # prediction["agent_trajectories_xy"] [8, 30, 8, 2]
 

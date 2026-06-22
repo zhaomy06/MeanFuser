@@ -133,6 +133,9 @@ class MeanfuserConfig:
     agent_future_context_temperature: float = 2.0
     agent_future_context_gate_init: float = -2.0
     agent_future_context_detach: bool = False
+    use_independent_agent_branch: bool = False
+    agent_aux_layers: int = 3
+    agent_detach_memory: bool = True
     negative_loss_weight: float = 1.5
 
     # BEV mapping
