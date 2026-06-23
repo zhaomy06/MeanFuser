@@ -21,9 +21,9 @@ export NUPLAN_MAPS_ROOT="$OPENSCENE_DATA_ROOT/maps"
 export NAVSIM_CACHE_ROOT="${NAVSIM_WORKSPACE}/cache"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 
-experiment_project="meanfuser_training"
+experiment_project="meanfuser_training_test"
 interaction_distance="${INTERACTION_DISTANCE:-8.0}"
-experiment_name="agent_future_trajectory_independent_agent_branch_c2_${interaction_distance}m_detach_memory"
+experiment_name="agent_future_trajectory_independent_agent_branch_c2_${interaction_distance}m_detach_memory_test"
 output_dir=${NAVSIM_EXP_ROOT}/${experiment_project}/${experiment_name}
 
 
@@ -67,11 +67,6 @@ mkdir -p "${output_dir}"
     +agent.config.use_independent_agent_branch=True \
     +agent.config.agent_aux_layers=3 \
     +agent.config.agent_detach_memory=True \
-    +agent.config.use_agent_future_context=False \
-    +agent.config.agent_future_context_distance=${interaction_distance} \
-    +agent.config.agent_future_context_temperature=2.0 \
-    +agent.config.agent_future_context_gate_init=-2.0 \
-    +agent.config.agent_future_context_detach=False \
     agent.lr=${lr} \
     cache_path=${NAVSIM_CACHE_ROOT}/trainval_v1_agent_future_cache \
     use_cache_without_dataset=True \

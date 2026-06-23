@@ -37,6 +37,16 @@ class ARMModel(nn.Module):
             nn.SiLU(),
             nn.Linear(config.tf_d_model, HORIZON * ACTION_DIM_DELTA, bias=False),
         )
+
+        if config.use_m2a:
+            self.m2a_attn = nn.MultiheadAttention(
+                config.tf_d_model,
+                config.tf_num_head,
+                dropout=config.tf_dropout,
+                batch_first=True,
+            )
+            self.m2a_norm = nn.LayerNorm(config.tf_d_model)
+            self.m2a_gate = nn.Parameter(torch.tensor(float(config.m2a_gate_init)))
         
         self.loss_fn = nn.L1Loss(reduction='mean')
 
@@ -66,6 +76,13 @@ class ARMModel(nn.Module):
         elif isinstance(module, nn.LayerNorm):
             torch.nn.init.zeros_(module.bias)
             torch.nn.init.ones_(module.weight)
+
+    def _apply_m2a(self, vocab, agent_query):
+        if self._config.m2a_detach_agent_query:
+            agent_query = agent_query.detach()
+        m2a_out, _ = self.m2a_attn(vocab, agent_query, agent_query)
+        m2a_out = self.m2a_norm(m2a_out)
+        return vocab + self.m2a_gate * m2a_out
     
     def get_arm_loss(self, predictions, targets):
         pred_delta_traj = predictions["diff_trajectory"]#[8, 8, 4]
@@ -76,10 +93,8 @@ class ARMModel(nn.Module):
         arm_loss = self.loss_fn(pred_delta_traj, gt_delta_trajectory)
         return arm_loss
     
-    def forward(self, outputs_dict, encoder_outputs, agent_future_tokens=None):
+    def forward(self, outputs_dict, encoder_outputs, agent_query=None):
         context_query = encoder_outputs.get('context_query', None)# [8, 30, 128]
-        if agent_future_tokens is not None:
-            context_query = torch.cat([context_query, agent_future_tokens], dim=1)
         trajectorys = outputs_dict['pred_diff_traj']# [8, 8, 8, 4]
         bs, num_proposals, num_poses, dim = trajectorys.shape
 
@@ -90,6 +105,9 @@ class ARMModel(nn.Module):
         cross_attn_output = self.norm1(cross_attn_output)
         embedded_vocab = embedded_vocab + cross_attn_output
         #embedded_vocab: [8, 8, 128]
+        if self._config.use_m2a:
+            assert agent_query is not None, "use_m2a requires agent_query from the decoupled agent branch"
+            embedded_vocab = self._apply_m2a(embedded_vocab, agent_query)
         waypoints = self.trajectory_recon(embedded_vocab.view(bs,-1)).view(bs, num_poses, -1)
         #  [8, 8, 128] -> [8, 1024] -> [8, 128] -> [8, 128] -> [8, 32] -> [8, 8, 4]
         trajectory = cumsum_traj(waypoints)

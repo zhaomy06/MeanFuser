@@ -192,33 +192,6 @@ class AgentTrajectoryHead(nn.Module):
         return {"agent_trajectories_xy": agent_trajectories_xy}
 
 
-class AgentFutureTokenEncoder(nn.Module):
-    def __init__(self, d_model: int, horizon: int = 8):
-        super().__init__()
-        self._trajectory_encoder = nn.Sequential(
-            nn.Linear(horizon * 2, d_model),
-            nn.LayerNorm(d_model),
-            nn.GELU(),
-            nn.Linear(d_model, d_model),
-        )
-        self._fusion = nn.Sequential(
-            nn.Linear(d_model * 2, d_model),
-            nn.LayerNorm(d_model),
-            nn.GELU(),
-            nn.Linear(d_model, d_model),
-        )
-
-    def forward(
-        self,
-        agent_trajectories_xy: torch.Tensor,
-        context_query: torch.Tensor,
-        agent_weight: torch.Tensor,
-    ) -> torch.Tensor:
-        trajectory_token = self._trajectory_encoder(agent_trajectories_xy.flatten(start_dim=-2))
-        tokens = self._fusion(torch.cat([context_query, trajectory_token], dim=-1))
-        return tokens * agent_weight[..., None].to(tokens.dtype)
-
-
 class SemanticMapHead(nn.Module):
     def __init__(self, config):
         super().__init__()

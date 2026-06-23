@@ -145,11 +145,12 @@ def _build_eval_command(
     score_max_workers: int,
     score_use_process_pool: bool,
     cache_name: str,
+    agent_config_overrides: List[str],
 ) -> List[str]:
     escaped_ckpt = _escape_hydra_value(str(ckpt_path))
     escaped_output_dir = _escape_hydra_value(str(eval_output_dir))
 
-    return [
+    command = [
         str(python_exe),
         str(run_pdm_script),
         "agent=meanfuser_agent",
@@ -171,6 +172,8 @@ def _build_eval_command(
         f"worker.max_workers={score_max_workers}",
         f"worker.use_process_pool={score_use_process_pool}",
     ]
+    command.extend(agent_config_overrides)
+    return command
 
 
 def _write_summary_csv(path: Path, results: Iterable[EvalResult]) -> None:
@@ -322,6 +325,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--score-worker", default="single_machine_thread_pool")
     parser.add_argument("--score-max-workers", type=int, default=64)
     parser.add_argument("--cache-name", default="traintest_v1_agent_future_cache")
+    parser.add_argument(
+        "--agent-config-override",
+        action="append",
+        default=[],
+        help="Extra Hydra override passed to each evaluation command, e.g. +agent.config.use_m2a=True. "
+        "May be specified multiple times.",
+    )
     # PDM scoring is CPU-bound pure-Python work. The default ThreadPoolExecutor is
     # GIL-bound (only ~1-2 cores used regardless of max_workers), which is the main
     # evaluation bottleneck. Use a ProcessPoolExecutor for true parallelism across
@@ -443,6 +453,7 @@ def main() -> int:
             score_max_workers=args.score_max_workers,
             score_use_process_pool=not args.score_thread_pool,
             cache_name=args.cache_name,
+            agent_config_overrides=args.agent_config_override,
         )
 
         start = dt.datetime.now()
