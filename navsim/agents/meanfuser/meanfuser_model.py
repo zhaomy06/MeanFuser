@@ -328,6 +328,12 @@ class MeanFlowHead(nn.Module):
 def _agent_trajectory_loss(
     targets: Dict[str, torch.Tensor], predictions: Dict[str, torch.Tensor], config: MeanfuserConfig
 ) -> torch.Tensor:
+    return _agent_trajectory_metrics(targets, predictions, config)["raw_loss"]
+
+
+def _agent_trajectory_metrics(
+    targets: Dict[str, torch.Tensor], predictions: Dict[str, torch.Tensor], config: MeanfuserConfig
+) -> Dict[str, torch.Tensor]:
     gt_states = targets["agent_states"]
     gt_agent_valid = targets["agent_labels"]
     gt_trajectories_xy = targets["agent_trajectories"][..., :2]
@@ -373,11 +379,36 @@ def _agent_trajectory_loss(
 
     valid_mask = torch.logical_and(gt_step_valid, selected_agent[..., None]).unsqueeze(-1)
     valid_count = valid_mask.sum() * gt_trajectories_xy.shape[-1]
+    selected_agent_count = selected_agent.sum()
+    valid_point_count = valid_mask.squeeze(-1).sum()
     if valid_count == 0:
-        return pred_trajectories_xy.sum() * 0.0
+        zero = pred_trajectories_xy.sum() * 0.0
+        return {
+            "raw_loss": zero,
+            "ade": zero,
+            "fde": zero,
+            "selected_agent_count": selected_agent_count.float(),
+            "valid_point_count": valid_point_count.float(),
+        }
 
     l1_loss = (pred_trajectories_xy - gt_trajectories_xy).abs() * valid_mask.float()
-    return l1_loss.sum() / valid_count.clamp(min=1)
+    raw_loss = l1_loss.sum() / valid_count.clamp(min=1)
+
+    displacement_error = torch.linalg.norm(pred_trajectories_xy - gt_trajectories_xy, dim=-1)
+    valid_step_mask = valid_mask.squeeze(-1)
+    ade = (displacement_error * valid_step_mask.float()).sum() / valid_point_count.clamp(min=1)
+
+    last_valid_indices = valid_steps.clamp(min=1).long() - 1
+    fde_per_agent = displacement_error.gather(-1, last_valid_indices.unsqueeze(-1)).squeeze(-1)
+    fde = (fde_per_agent * selected_agent.float()).sum() / selected_agent_count.clamp(min=1)
+
+    return {
+        "raw_loss": raw_loss,
+        "ade": ade,
+        "fde": fde,
+        "selected_agent_count": selected_agent_count.float(),
+        "valid_point_count": valid_point_count.float(),
+    }
 
 
 class MeanfuserModel(nn.Module):
@@ -528,7 +559,8 @@ class MeanfuserModel(nn.Module):
 
         meanflow_loss = self._meanflow_head(encoder_output, targets["trajectory"])
         arm_loss = self._arm_model_head.get_arm_loss(predictions, targets)
-        agent_trajectory_loss = _agent_trajectory_loss(targets, predictions, self._config)
+        agent_trajectory_metrics = _agent_trajectory_metrics(targets, predictions, self._config)
+        agent_trajectory_loss = agent_trajectory_metrics["raw_loss"]
         bev_semantic_loss, bev_semantic_map = self._semantic_map_head(
             encoder_output["bev_feature_upscale"], targets
         )
@@ -559,12 +591,20 @@ class MeanfuserModel(nn.Module):
                 "meanflow_loss": self._config.meanflow_loss_weight * meanflow_loss,
                 "arm_loss": self._config.arm_loss_weight * arm_loss,
                 "agent_trajectory_loss": self._config.agent_trajectory_weight * agent_trajectory_loss,
+                "agent_raw_trajectory_loss": agent_trajectory_loss,
+                "agent_ade": agent_trajectory_metrics["ade"],
+                "agent_fde": agent_trajectory_metrics["fde"],
+                "agent_selected_count": agent_trajectory_metrics["selected_agent_count"],
+                "agent_valid_point_count": agent_trajectory_metrics["valid_point_count"],
                 "bev_semantic_loss": self._config.bev_semantic_loss_weight
                 * bev_semantic_loss,
             }
         )
         if self._config.use_m2a:
-            results["m2a_gate"] = self._arm_model_head.m2a_gate.detach()
+            m2a_gate = self._arm_model_head.m2a_gate.detach().float()
+            results["m2a_gate"] = m2a_gate.mean()
+            results["m2a_gate_abs_mean"] = m2a_gate.abs().mean()
+            results["m2a_gate_norm"] = m2a_gate.norm()
 
         return results
 

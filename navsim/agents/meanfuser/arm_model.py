@@ -39,6 +39,9 @@ class ARMModel(nn.Module):
         )
 
         if config.use_m2a:
+            assert config.m2a_gate_mode in {"scalar", "channel"}, (
+                f"Unsupported m2a_gate_mode: {config.m2a_gate_mode}"
+            )
             self.m2a_attn = nn.MultiheadAttention(
                 config.tf_d_model,
                 config.tf_num_head,
@@ -46,7 +49,12 @@ class ARMModel(nn.Module):
                 batch_first=True,
             )
             self.m2a_norm = nn.LayerNorm(config.tf_d_model)
-            self.m2a_gate = nn.Parameter(torch.tensor(float(config.m2a_gate_init)))
+            if config.m2a_gate_mode == "channel":
+                self.m2a_gate = nn.Parameter(
+                    torch.full((config.tf_d_model,), float(config.m2a_gate_init))
+                )
+            else:
+                self.m2a_gate = nn.Parameter(torch.tensor(float(config.m2a_gate_init)))
         
         self.loss_fn = nn.L1Loss(reduction='mean')
 

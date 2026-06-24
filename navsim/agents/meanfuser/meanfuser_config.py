@@ -131,7 +131,9 @@ class MeanfuserConfig:
     use_independent_agent_branch: bool = False
     use_m2a: bool = False
     m2a_detach_agent_query: bool = True
+    m2a_gate_mode: str = "scalar"
     m2a_gate_init: float = 0.0
+    m2a_gate_lr_mult: float = 1.0
     agent_aux_layers: int = 3
     agent_detach_memory: bool = True
     negative_loss_weight: float = 1.5

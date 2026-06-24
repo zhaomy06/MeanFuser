@@ -1,6 +1,7 @@
 import timm
 import math
 import copy
+import os
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -13,17 +14,27 @@ class ResNetBackbone(nn.Module):
 
         super().__init__()
         self.config = config
+        if config.image_architecture.lower() == "resnet34":
+            resnet_ckpt_path = config.resnet34_ckpt_path
+        elif config.image_architecture.lower() == "resnet18":
+            resnet_ckpt_path = config.resnet18_ckpt_path
+        elif config.image_architecture.lower() == "resnet50":
+            resnet_ckpt_path = config.resnet50_ckpt_path
+        else:
+            resnet_ckpt_path = None
         try:
-            self.image_encoder = timm.create_model(config.image_architecture, pretrained=True, features_only=True)
+            if resnet_ckpt_path is not None and os.path.isfile(resnet_ckpt_path):
+                self.image_encoder = timm.create_model(
+                    config.image_architecture,
+                    pretrained=True,
+                    features_only=True,
+                    pretrained_cfg_overlay=dict(file=resnet_ckpt_path),
+                )
+            else:
+                self.image_encoder = timm.create_model(config.image_architecture, pretrained=True, features_only=True)
         except Exception as e:
             print(f"Failed to load image encoder with error: {e}")
-            if config.image_architecture.lower() == "resnet34":
-                resnet_ckpt_path = config.resnet34_ckpt_path
-            elif config.image_architecture.lower() == "resnet18":
-                resnet_ckpt_path = config.resnet18_ckpt_path
-            elif config.image_architecture.lower() == "resnet50":
-                resnet_ckpt_path = config.resnet50_ckpt_path
-            else:
+            if resnet_ckpt_path is None:
                 raise ValueError("Unsupported image architecture")
             self.image_encoder = timm.create_model(config.image_architecture, pretrained=True, features_only=True,
                                                    pretrained_cfg_overlay=dict(file=resnet_ckpt_path))

@@ -97,23 +97,55 @@ class MeanfuserAgent(AbstractAgent):
         return loss_dict
 
     def get_optimizers(self) -> Union[Optimizer, Dict[str, Union[Optimizer, LRScheduler]]]:
+        gate_params_name = '_arm_model_head.m2a_gate'
+        use_gate_lr_mult = self._config.use_m2a and self._config.m2a_gate_lr_mult != 1.0
         
         if self._config.scheduler_type == 'constant':
+            if use_gate_lr_mult:
+                gate_params = list(
+                    filter(lambda kv: gate_params_name in kv[0], self.meanfuser_model.named_parameters()))
+                default_params = list(
+                    filter(lambda kv: gate_params_name not in kv[0], self.meanfuser_model.named_parameters()))
+                params_lr_dict = [
+                    {'params': [tmp[1] for tmp in default_params]},
+                    {
+                        'params': [tmp[1] for tmp in gate_params],
+                        'lr': self._lr * self._config.m2a_gate_lr_mult,
+                    },
+                ]
+                return torch.optim.Adam(params_lr_dict, lr=self._lr)
             return torch.optim.Adam(self.meanfuser_model.parameters(), lr=self._lr)
         elif self._config.scheduler_type == 'warmup_cos':
             backbone_params_name = '_backbone.image_encoder'
             img_backbone_params = list(
                 filter(lambda kv: backbone_params_name in kv[0], self.meanfuser_model.named_parameters()))
+            gate_params = list(
+                filter(lambda kv: use_gate_lr_mult and gate_params_name in kv[0], self.meanfuser_model.named_parameters()))
             default_params = list(
-                filter(lambda kv: backbone_params_name not in kv[0], self.meanfuser_model.named_parameters()))
+                filter(
+                    lambda kv: backbone_params_name not in kv[0]
+                    and not (use_gate_lr_mult and gate_params_name in kv[0]),
+                    self.meanfuser_model.named_parameters(),
+                )
+            )
             params_lr_dict = [
-                {'params': [tmp[1] for tmp in default_params]},
+                {'params': [tmp[1] for tmp in default_params], 'lr': self._lr, 'lr_scale': 1.0},
                 {
                     'params': [tmp[1] for tmp in img_backbone_params],
                     'lr': self._lr * self._config.lr_mult_backbone,
+                    'lr_scale': self._config.lr_mult_backbone,
                     'weight_decay': self._config.backbone_wd
                 }
             ]
+            if use_gate_lr_mult:
+                params_lr_dict.append(
+                    {
+                        'params': [tmp[1] for tmp in gate_params],
+                        'lr': self._lr * self._config.m2a_gate_lr_mult,
+                        'lr_scale': self._config.m2a_gate_lr_mult,
+                        'weight_decay': 0.0,
+                    }
+                )
             
             optim = torch.optim.AdamW(params_lr_dict, lr=self._lr, weight_decay=self._config.weight_decay)
             scheduler = WarmupCosLR(
@@ -192,7 +224,7 @@ class WarmupCosLR(_LRScheduler):
                     / (self.epochs - self.warmup_epochs)
                 )
             )
-        if "lr_scale" in self.optimizer.param_groups[0]:
-            return [lr * group["lr_scale"] for group in self.optimizer.param_groups]
+        if any("lr_scale" in group for group in self.optimizer.param_groups):
+            return [lr * group.get("lr_scale", 1.0) for group in self.optimizer.param_groups]
 
         return [lr for _ in self.optimizer.param_groups]
