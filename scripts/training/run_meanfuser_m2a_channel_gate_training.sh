@@ -33,6 +33,10 @@ lr=2e-4
 batch_size=8
 max_epochs=100
 devices=4
+num_workers="${NUM_WORKERS:-24}"
+prefetch_factor="${PREFETCH_FACTOR:-4}"
+eval_num_workers="${EVAL_NUM_WORKERS:-24}"
+eval_prefetch_factor="${EVAL_PREFETCH_FACTOR:-4}"
 
 echo "[INFO] experiment_name=${experiment_name}"
 echo "[INFO] output_dir=${output_dir}"
@@ -40,6 +44,8 @@ echo "[INFO] python=${PYTHON_BIN}"
 echo "[INFO] CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
 echo "[INFO] interaction_distance=${interaction_distance}"
 echo "[INFO] m2a_gate_lr_mult=${gate_lr_mult}"
+echo "[INFO] num_workers=${num_workers}"
+echo "[INFO] prefetch_factor=${prefetch_factor}"
 mkdir -p "${output_dir}"
 
 "${PYTHON_BIN}" "${NAVSIM_DEVKIT_ROOT}/navsim/planning/script/run_training.py" \
@@ -50,6 +56,9 @@ mkdir -p "${output_dir}"
     experiment_uid=${experiment_name} \
     train_test_split=navtrain \
     dataloader.params.batch_size=${batch_size} \
+    dataloader.params.num_workers=${num_workers} \
+    dataloader.params.prefetch_factor=${prefetch_factor} \
+    +dataloader.params.persistent_workers=True \
     +trainer.params.devices=${devices} \
     trainer.params.max_epochs=${max_epochs} \
     agent.config.ckpt_path=${NAVSIM_EXP_ROOT}/resnet34_model.bin \
@@ -91,8 +100,8 @@ echo "[INFO] eval CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
     --split navtest \
     --devices ${devices} \
     --batch-size 32 \
-    --num-workers 8 \
-    --prefetch-factor 4 \
+    --num-workers ${eval_num_workers} \
+    --prefetch-factor ${eval_prefetch_factor} \
     --agent-config-override +agent.config.use_independent_agent_branch=True \
     --agent-config-override +agent.config.agent_aux_layers=3 \
     --agent-config-override +agent.config.agent_detach_memory=True \

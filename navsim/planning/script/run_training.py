@@ -161,11 +161,16 @@ def main(cfg: DictConfig) -> None:
                                 find_unused_parameters=True,)
                     )
     
+    ckpt_path = cfg.get("ckpt_path", None) or None
+    if ckpt_path:
+        logger.info("Resuming Training from checkpoint: %s", ckpt_path)
+
     logger.info("Starting Training")
     trainer.fit(
         model=lightning_module,
         train_dataloaders=train_dataloader,
         val_dataloaders=val_dataloader,
+        ckpt_path=ckpt_path,
     )
 
 

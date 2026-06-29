@@ -16,10 +16,15 @@ class SinusoidalPosEmb(nn.Module):
     def forward(self, x):
         device = x.device
         half_dim = self.dim // 2
+        # 64
         emb = math.log(10000) / (half_dim - 1)
+        # scalar
         emb = torch.exp(torch.arange(half_dim, device=device) * -emb)
+        # [64]
         emb = x[:, None] * emb[None, :]
+        # [B] -> [B, 64]
         emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
+        # [B, 64] + [B, 64] -> [B, 128]
         return emb
 
 
@@ -109,8 +114,11 @@ class SimpleDiffusionTransformer(nn.Module):
         training=True,
     ):
         B, HORIZON, DIM = sample.shape
+        # forward中sample：[B, 8, 4]  sample中   sample：[64, 8, 4]
         sample = sample.view(B, -1).float()
+        # [B, 8, 4] -> [B, 32]
         input_emb = self.input_emb(sample)
+        # input_emb: [B, 32] -> [B, 128]
 
         timesteps_t = time_t
         timesteps_r = time_r
@@ -119,61 +127,89 @@ class SimpleDiffusionTransformer(nn.Module):
             timesteps_t = torch.tensor(
                 [timesteps_t], dtype=torch.long, device=sample.device
             )
+            # [1]
             timesteps_r = torch.tensor(
                 [timesteps_r], dtype=torch.long, device=sample.device
             )
+            # [1]
         elif torch.is_tensor(timesteps_t) and len(timesteps_t.shape) == 0:
             timesteps_t = timesteps_t[None].to(sample.device)
+            # [] -> [1]
             timesteps_r = timesteps_r[None].to(sample.device)
+            # [] -> [1]
         # broadcast to batch dimension in a way that's compatible with ONNX/Core ML
         timesteps_t = timesteps_t.expand(sample.shape[0])
+        # [B]
         timesteps_r = timesteps_r.expand(sample.shape[0])
+        # [B]
 
         time_t_emb = self.time_t_emb(timesteps_t).unsqueeze(1)
         time_r_emb = self.time_r_emb(timesteps_t - timesteps_r).unsqueeze(1)
+        # time_t_emb:  [8] -> [B, 128] -> [B, 1, 128]
+        # time_r_emb:  [8] -> [B, 128] -> [B, 1, 128]
         # r < t
         time_emb = time_t_emb + time_r_emb
+        # [B, 1, 128]
         # time_emb = torch.cat([time_t_emb, time_r_emb], dim=1)
 
         cond_embeddings = time_emb
+        # [B, 1, 128]
         if bev_query is not None:
             cond_embeddings = torch.cat([time_emb, bev_query], dim=1)
+            # [B, 1, 128] + [B, 1024, 128] -> [B, 1025, 128]
         if context_query is not None:
             cond_embeddings = torch.cat([cond_embeddings, context_query], dim=1)
-
+            # [B, 1025, 128] + [B, 30, 128] -> [B, 1055, 128]
+        # cond_embeddings: [B, 1055, 128]
         position_embeddings = self.cond_pos_emb[
             :, : cond_embeddings.shape[1], :
         ]  # each position maps to a (learnable) vector
+        # position_embeddings: [1, 1055, 128]
         c = cond_embeddings + position_embeddings
+        # c:  [B, 1055, 128]
 
         # decoder
         token_embeddings = input_emb.unsqueeze(1)
+        # token_embeddings:  [B, 1, 128]
         position_embeddings = self.pos_emb[
             :, : token_embeddings.shape[1], :
         ]  # each position maps to a (learnable) vector
+        # position_embeddings: [1, 1, 128]
         x = token_embeddings + position_embeddings
+        # x: [B, 1, 128]
 
         down_latents = []
         for block in self.blocks:
             if isinstance(block, nn.MultiheadAttention):
                 x = block(x, c, c)[0]
+                # [B, 1, 128]
             elif isinstance(block, nn.TransformerDecoder):
                 x = block(tgt=x, memory=c)
+                # [B, 1, 128]
             else:
                 raise ValueError(f"Unknown block type: {type(block)}")
             down_latents.append(x)
-
+            # down_latents[i] [B, 1, 128]
+        # down_latents[0]: [64, 1, 128]
         x = self.ln_f(x)
         x = self.output_emb(x)
+        # x: [B, 1, 128] -> [B, 1, 32]
         velocity_pred = x.squeeze(1).view(B, HORIZON, DIM)
-
+        # [8, 8, 4]
+        # sample时 [64, 8, 4]
         if training:
             up_features_tensor = torch.stack(
                 [f.flatten(1) for f in down_latents], dim=0
             )
+            # x:                [B, 1, D]
+            # f.flatten(1):     [B, D]
+            # [1, B, 128]
             return velocity_pred, up_features_tensor
+            # up_features_tensor: [1, 64, 128]
         else:
             return velocity_pred
+
+            # sample时：velocity_pred: [64, 8, 4]
 
 
 class AgentTrajectoryHead(nn.Module):
@@ -188,7 +224,9 @@ class AgentTrajectoryHead(nn.Module):
 
     def forward(self, context_query: torch.Tensor) -> Dict[str, torch.Tensor]:
         batch_size, num_agents, _ = context_query.shape
+        # [8, 30, 128]
         agent_trajectories_xy = self._mlp_trajectory(context_query).view(batch_size, num_agents, self._horizon, 2)
+        # [8, 30, 128] -> [8, 30, 16] -> [8, 30, 8, 2]
         return {"agent_trajectories_xy": agent_trajectories_xy}
 
 
@@ -228,10 +266,13 @@ class SemanticMapHead(nn.Module):
     def forward(self, bev_feature, targets):
         # bev_feature [8, 64, 64, 64]
         bev_semantic_map = self._bev_semantic_head(bev_feature)
+        # [8, 64, 64, 64] -> [8, 7, 128, 256]
         # pred_bev_semantic_map [8, 7, 128, 256] 7是BEV 语义类别数
         # compute loss
         bev_semantic_loss = F.cross_entropy(
             bev_semantic_map, targets["bev_semantic_map"].long()
         )
+        # [8, 7, 128, 256] + [8, 128, 256] -> scalar
         # targets["bev_semantic_map"]        [8, 128, 256]
         return bev_semantic_loss, bev_semantic_map
+        # scalar, [8, 7, 128, 256]

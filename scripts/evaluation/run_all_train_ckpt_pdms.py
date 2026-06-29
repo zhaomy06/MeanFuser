@@ -269,6 +269,8 @@ def _prepare_env(workspace: Path) -> dict[str, str]:
     # failing network HEAD request + retries before falling back to the local file.
     env.setdefault("HF_HUB_OFFLINE", "1")
     env.setdefault("TRANSFORMERS_OFFLINE", "1")
+    env.setdefault("PDM_SCORE_TOKENS_PER_CHUNK", "32")
+    env.setdefault("PDM_SCORE_SORT_BEFORE_AVERAGE", "1")
     # The `navsim` package is not pip-installed; it lives under MeanFuser/. When
     # the eval script is launched via an absolute path, sys.path[0] becomes the
     # script's directory (not the cwd), so `import navsim` fails. Prepend the
@@ -308,13 +310,9 @@ def _parse_args() -> argparse.Namespace:
         "Defaults to the meanfuser conda env python if it exists, otherwise sys.executable.",
     )
     parser.add_argument("--split", default="navtest", choices=["navtest", "navtrain", "trainval", "test"])
-    # NOTE: The following defaults are tuned for pure throughput speed-up and do
-    # NOT change PDMS numerical results:
-    #   - batch-size / num-workers / prefetch-factor / devices / score-max-workers
-    #     only affect how fast inference & scoring run, not per-token outputs.
-    #   - precision is intentionally kept at "16-mixed" to remain bit-compatible
-    #     with previously produced scores. Do NOT switch to bf16/fp32 if you need
-    #     to reproduce earlier numbers exactly.
+    # NOTE: Do not change batch-size when strict PDMS reproducibility is needed:
+    # MeanFlowHead samples random proposal noise with a shape tied to batch size.
+    # The score worker settings below only affect CPU scoring throughput.
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--prefetch-factor", type=int, default=4)

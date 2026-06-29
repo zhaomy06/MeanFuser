@@ -1,5 +1,6 @@
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
+import hashlib
 import logging
 import pickle
 import gzip
@@ -12,6 +13,8 @@ from navsim.common.dataloader import SceneLoader
 from navsim.planning.training.abstract_feature_target_builder import AbstractFeatureBuilder, AbstractTargetBuilder
 
 logger = logging.getLogger(__name__)
+
+CACHE_ONLY_INDEX_VERSION = 1
 
 
 def load_feature_target_from_pickle(path: Path) -> Dict[str, torch.Tensor]:
@@ -82,6 +85,91 @@ class CacheOnlyDataset(torch.utils.data.Dataset):
         return self._load_scene_with_token(self.tokens[idx])
 
     @staticmethod
+    def _builder_index_names(
+        feature_builders: List[AbstractFeatureBuilder],
+        target_builders: List[AbstractTargetBuilder],
+    ) -> List[str]:
+        names = [f"feature:{builder.get_unique_name()}" for builder in feature_builders]
+        names += [f"target:{builder.get_unique_name()}" for builder in target_builders]
+        return sorted(names)
+
+    @staticmethod
+    def _log_index_name(cache_path: Path, log_name: Path) -> str:
+        try:
+            return str(log_name.relative_to(cache_path))
+        except ValueError:
+            return str(log_name)
+
+    @staticmethod
+    def _cache_index_path(
+        cache_path: Path,
+        feature_builders: List[AbstractFeatureBuilder],
+        target_builders: List[AbstractTargetBuilder],
+        log_names: List[Path],
+    ) -> Path:
+        index_parts = [
+            f"version:{CACHE_ONLY_INDEX_VERSION}",
+            f"cache_path:{cache_path.resolve()}",
+        ]
+        for builder_name in CacheOnlyDataset._builder_index_names(feature_builders, target_builders):
+            index_parts.append(f"builder:{builder_name}")
+        log_entries = []
+        for log_name in log_names:
+            log_path = cache_path / log_name
+            log_entries.append(
+                (
+                    CacheOnlyDataset._log_index_name(cache_path, log_name),
+                    log_path.stat().st_mtime_ns,
+                )
+            )
+        for log_name, log_mtime in sorted(log_entries):
+            index_parts.append(f"log:{log_name}:{log_mtime}")
+
+        digest = hashlib.sha256("\n".join(index_parts).encode("utf-8")).hexdigest()
+        return cache_path / ".cache_only_index" / f"{digest}.pkl"
+
+    @staticmethod
+    def _read_cache_index(index_path: Path, cache_path: Path) -> Optional[Dict[str, Path]]:
+        if os.environ.get("FORCE_REBUILD_CACHE_INDEX", "0") == "1":
+            return None
+        if not index_path.is_file():
+            return None
+        try:
+            with index_path.open("rb") as f:
+                payload = pickle.load(f)
+            if payload.get("version") != CACHE_ONLY_INDEX_VERSION:
+                return None
+            valid_cache_paths = {}
+            for token, stored_path in payload["entries"]:
+                sample_path = Path(stored_path)
+                valid_cache_paths[token] = sample_path if sample_path.is_absolute() else cache_path / sample_path
+            logger.info("Loaded CacheOnlyDataset index: %s", index_path)
+            return valid_cache_paths
+        except Exception as exc:
+            logger.warning("Failed to load CacheOnlyDataset index %s: %s", index_path, exc)
+            return None
+
+    @staticmethod
+    def _write_cache_index(index_path: Path, cache_path: Path, valid_cache_paths: Dict[str, Path]) -> None:
+        try:
+            index_path.parent.mkdir(parents=True, exist_ok=True)
+            entries = []
+            for token, sample_path in valid_cache_paths.items():
+                try:
+                    stored_path = str(sample_path.relative_to(cache_path))
+                except ValueError:
+                    stored_path = str(sample_path)
+                entries.append((token, stored_path))
+            payload = {"version": CACHE_ONLY_INDEX_VERSION, "entries": entries}
+            tmp_path = index_path.with_name(f".{index_path.name}.{os.getpid()}.tmp")
+            with tmp_path.open("wb") as f:
+                pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp_path, index_path)
+            logger.info("Wrote CacheOnlyDataset index: %s", index_path)
+        except Exception as exc:
+            logger.warning("Failed to write CacheOnlyDataset index %s: %s", index_path, exc)
+
+    @staticmethod
     def _load_valid_caches(
         cache_path: Path,
         feature_builders: List[AbstractFeatureBuilder],
@@ -97,6 +185,11 @@ class CacheOnlyDataset(torch.utils.data.Dataset):
         :return: dictionary of tokens and sample paths as keys / values
         """
 
+        index_path = CacheOnlyDataset._cache_index_path(cache_path, feature_builders, target_builders, log_names)
+        indexed_cache_paths = CacheOnlyDataset._read_cache_index(index_path, cache_path)
+        if indexed_cache_paths is not None:
+            return indexed_cache_paths
+
         valid_cache_paths: Dict[str, Path] = {}
 
         for log_name in tqdm(log_names, desc="Loading Valid Caches"):
@@ -109,6 +202,7 @@ class CacheOnlyDataset(torch.utils.data.Dataset):
                 if all(found_caches):
                     valid_cache_paths[token_path.name] = token_path
 
+            CacheOnlyDataset._write_cache_index(index_path, cache_path, valid_cache_paths)
         return valid_cache_paths
 
     def _load_scene_with_token(self, token: str) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:

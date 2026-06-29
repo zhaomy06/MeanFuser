@@ -6,9 +6,41 @@ from pathlib import Path
 from tqdm import tqdm
 import pickle
 import lzma
+import gzip
 
 from navsim.common.dataclasses import AgentInput, Scene, SceneFilter, SensorConfig
 from navsim.planning.metric_caching.metric_cache import MetricCache
+
+
+XZ_MAGIC = b"\xfd7zXZ\x00"
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+LZ4_MAGIC = b"\x04\x22\x4d\x18"
+GZIP_MAGIC = b"\x1f\x8b"
+
+
+def _read_compressed_pickle_bytes(path: Path) -> bytes:
+    header = path.read_bytes()[:6]
+    if header.startswith(XZ_MAGIC):
+        with lzma.open(path, "rb") as f:
+            return f.read()
+    if header.startswith(GZIP_MAGIC):
+        with gzip.open(path, "rb") as f:
+            return f.read()
+    if header.startswith(ZSTD_MAGIC):
+        try:
+            import zstandard as zstd
+        except ImportError as exc:
+            raise ImportError("Reading zstd metric cache requires the zstandard package.") from exc
+        with path.open("rb") as f:
+            return zstd.ZstdDecompressor().decompress(f.read())
+    if header.startswith(LZ4_MAGIC):
+        try:
+            import lz4.frame
+        except ImportError as exc:
+            raise ImportError("Reading lz4 metric cache requires the lz4 package.") from exc
+        with path.open("rb") as f:
+            return lz4.frame.decompress(f.read())
+    return path.read_bytes()
 
 
 def filter_scenes(data_path: Path, scene_filter: SceneFilter) -> Dict[str, List[Dict[str, Any]]]:
@@ -177,7 +209,7 @@ class MetricCacheLoader:
         metadata_file = [file for file in metadata_dir.iterdir() if ".csv" in str(file)][0]
         with open(str(metadata_file), "r") as f:
             cache_paths = f.read().splitlines()[1:]
-        metric_cache_dict = {cache_path.split("/")[-2]: cache_path for cache_path in cache_paths}
+        metric_cache_dict = {cache_path.split("/")[-2]: Path(cache_path) for cache_path in cache_paths}
         return metric_cache_dict
 
     @property
@@ -206,8 +238,8 @@ class MetricCacheLoader:
         :param token: unique identifier of scene
         :return: metric cache dataclass
         """
-        with lzma.open(self.metric_cache_paths[token], "rb") as f:
-            metric_cache: MetricCache = pickle.load(f)
+        path = Path(self.metric_cache_paths[token])
+        metric_cache: MetricCache = pickle.loads(_read_compressed_pickle_bytes(path))
         return metric_cache
 
     def to_pickle(self, path: Path) -> None:

@@ -38,24 +38,6 @@ class ARMModel(nn.Module):
             nn.Linear(config.tf_d_model, HORIZON * ACTION_DIM_DELTA, bias=False),
         )
 
-        if config.use_m2a:
-            assert config.m2a_gate_mode in {"scalar", "channel"}, (
-                f"Unsupported m2a_gate_mode: {config.m2a_gate_mode}"
-            )
-            self.m2a_attn = nn.MultiheadAttention(
-                config.tf_d_model,
-                config.tf_num_head,
-                dropout=config.tf_dropout,
-                batch_first=True,
-            )
-            self.m2a_norm = nn.LayerNorm(config.tf_d_model)
-            if config.m2a_gate_mode == "channel":
-                self.m2a_gate = nn.Parameter(
-                    torch.full((config.tf_d_model,), float(config.m2a_gate_init))
-                )
-            else:
-                self.m2a_gate = nn.Parameter(torch.tensor(float(config.m2a_gate_init)))
-        
         self.loss_fn = nn.L1Loss(reduction='mean')
 
         self.apply(self._init_weights)
@@ -85,13 +67,6 @@ class ARMModel(nn.Module):
             torch.nn.init.zeros_(module.bias)
             torch.nn.init.ones_(module.weight)
 
-    def _apply_m2a(self, vocab, agent_query):
-        if self._config.m2a_detach_agent_query:
-            agent_query = agent_query.detach()
-        m2a_out, _ = self.m2a_attn(vocab, agent_query, agent_query)
-        m2a_out = self.m2a_norm(m2a_out)
-        return vocab + self.m2a_gate * m2a_out
-    
     def get_arm_loss(self, predictions, targets):
         pred_delta_traj = predictions["diff_trajectory"]#[8, 8, 4]
 
@@ -113,9 +88,6 @@ class ARMModel(nn.Module):
         cross_attn_output = self.norm1(cross_attn_output)
         embedded_vocab = embedded_vocab + cross_attn_output
         #embedded_vocab: [8, 8, 128]
-        if self._config.use_m2a:
-            assert agent_query is not None, "use_m2a requires agent_query from the decoupled agent branch"
-            embedded_vocab = self._apply_m2a(embedded_vocab, agent_query)
         waypoints = self.trajectory_recon(embedded_vocab.view(bs,-1)).view(bs, num_poses, -1)
         #  [8, 8, 128] -> [8, 1024] -> [8, 128] -> [8, 128] -> [8, 32] -> [8, 8, 4]
         trajectory = cumsum_traj(waypoints)
