@@ -1,6 +1,5 @@
 **__pycache__
 *.egg-info
-exp/**
-!exp/**/
-!exp/**/hydra/
-!exp/**/hydra/**
+exp/
+scripts/
+navsim/planning/script/run_pdm_predict_multi_ckpt.py
