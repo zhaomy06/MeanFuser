@@ -23,31 +23,6 @@ from navsim.agents.meanfuser.modules import (
 from navsim.agents.meanfuser.meanfuser_backbone import ResNetBackbone
 
 
-class AgentStateHead(nn.Module):
-    def __init__(self, d_model: int):
-        super().__init__()
-        self._mlp_state = nn.Sequential(
-            nn.Linear(d_model, d_model),
-            nn.ReLU(inplace=True),
-            nn.Linear(d_model, 5),
-        )
-
-    def forward(self, agent_query: torch.Tensor) -> Dict[str, torch.Tensor]:
-        raw = self._mlp_state(agent_query)
-        # [8, 30, 128] -> [8, 30, 5]
-        heading_vec = F.normalize(raw[..., 2:4], dim=-1, eps=1e-6)
-        # [8, 30, 2]
-        return {
-            "agent_state_xy": raw[..., :2],
-            # [8, 30, 2]
-            "agent_state_heading_vec": heading_vec,
-            # [8, 30, 2]
-            "agent_state_heading": torch.atan2(heading_vec[..., 1], heading_vec[..., 0]),
-            # [8, 30]
-            "agent_state_logit": raw[..., 4],
-            # [8, 30]
-        }
-
 class MeanFlowHead(nn.Module):
     def __init__(
         self,
@@ -255,11 +230,7 @@ class MeanFlowHead(nn.Module):
         # [8, 30, 128]
         agent_future_xy = None if agent_output is None else agent_output.get("agent_trajectories_xy", None)
         # [8, 30, 8, 2]
-        agent_state_xy = None if agent_output is None else agent_output.get("agent_state_xy", None)
-        # [8, 30, 2]
-        agent_state_heading_vec = None if agent_output is None else agent_output.get("agent_state_heading_vec", None)
-        # [8, 30, 2]
-        agent_valid = None if agent_output is None else agent_output.get("agent_state_valid", None)
+        agent_valid = None if agent_output is None else agent_output.get("agent_valid", None)
         # [8, 30]
         if context_query is not None:
             context_query = context_query.contiguous().repeat_interleave(num_proposals, dim=0)
@@ -301,8 +272,6 @@ class MeanFlowHead(nn.Module):
                 context_query,
                 agent_tokens,
                 agent_future_xy,
-                agent_state_xy,
-                agent_state_heading_vec,
                 agent_valid,
                 batch_size,
                 num_proposals,
@@ -351,8 +320,6 @@ class MeanFlowHead(nn.Module):
             context_query,
             agent_tokens,
             agent_future_xy,
-            agent_state_xy,
-            agent_state_heading_vec,
             agent_valid,
             batch_size,
             num_proposals,
@@ -410,11 +377,7 @@ class MeanFlowHead(nn.Module):
         # [8, 30, 128]
         agent_future_xy = None if agent_output is None else agent_output.get("agent_trajectories_xy", None)
         # [8, 30, 8, 2]
-        agent_state_xy = None if agent_output is None else agent_output.get("agent_state_xy", None)
-        # [8, 30, 2]
-        agent_state_heading_vec = None if agent_output is None else agent_output.get("agent_state_heading_vec", None)
-        # [8, 30, 2]
-        agent_valid = None if agent_output is None else agent_output.get("agent_state_valid", None)
+        agent_valid = None if agent_output is None else agent_output.get("agent_valid", None)
         # [8, 30]
         device = bev_query.device
         dtype = bev_query.dtype
@@ -478,8 +441,6 @@ class MeanFlowHead(nn.Module):
                 context_query,
                 agent_tokens,
                 agent_future_xy,
-                agent_state_xy,
-                agent_state_heading_vec,
                 agent_valid,
                 BS,
                 NUM_PROPOSALS,
@@ -517,8 +478,6 @@ class MeanFlowHead(nn.Module):
                     context_query,
                     agent_tokens,
                     agent_future_xy,
-                    agent_state_xy,
-                    agent_state_heading_vec,
                     agent_valid,
                     BS,
                     NUM_PROPOSALS,
@@ -685,44 +644,29 @@ def _agent_trajectory_metrics(
     }
 
 
-def _agent_state_metrics(
-    targets: Dict[str, torch.Tensor], predictions: Dict[str, torch.Tensor]
-) -> Dict[str, torch.Tensor]:
-    gt_states = targets["agent_states"]
-    # [8, 30, state_dim]
+def _agent_valid_metrics(targets: Dict[str, torch.Tensor], predictions: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
     gt_valid = targets["agent_labels"].bool()
     # [8, 30]
-    pred_xy = predictions["agent_state_xy"]
-    # [8, 30, 2]
-    pred_heading_vec = predictions["agent_state_heading_vec"]
-    # [8, 30, 2]
-    pred_logit = predictions["agent_state_logit"]
+    pred_logit = predictions["agent_valid_logit"]
     # [8, 30]
-
-    gt_xy = gt_states[..., BoundingBox2DIndex.POINT].to(pred_xy.dtype)
-    # [8, 30, 2]
-    gt_heading = gt_states[..., BoundingBox2DIndex.HEADING].to(pred_xy.dtype)
-    # [8, 30]
-    gt_heading_vec = torch.stack([gt_heading.cos(), gt_heading.sin()], dim=-1)
-    # [8, 30, 2]
-
-    valid_float = gt_valid.float()
-    # [8, 30]
-    valid_count = valid_float.sum().clamp(min=1.0)
-    # scalar
-    xy_loss = ((pred_xy - gt_xy).abs().sum(dim=-1) * valid_float).sum() / (valid_count * 2.0)
-    # scalar
-    heading_loss = ((pred_heading_vec - gt_heading_vec).abs().sum(dim=-1) * valid_float).sum() / (valid_count * 2.0)
-    # scalar
     label_loss = F.binary_cross_entropy_with_logits(pred_logit, gt_valid.float())
     # scalar
-    raw_loss = xy_loss + heading_loss + label_loss
+    pred_valid = pred_logit.sigmoid() > 0.5
+    # [8, 30]
+    true_positive = torch.logical_and(pred_valid, gt_valid).sum().float()
+    # scalar
+    pred_positive = pred_valid.sum().float().clamp(min=1.0)
+    # scalar
+    gt_positive = gt_valid.sum().float().clamp(min=1.0)
+    # scalar
+    precision = true_positive / pred_positive
+    # scalar
+    recall = true_positive / gt_positive
     # scalar
     return {
-        "raw_loss": raw_loss,
-        "xy_loss": xy_loss,
-        "heading_loss": heading_loss,
         "label_loss": label_loss,
+        "precision": precision,
+        "recall": recall,
     }
 
 
@@ -777,7 +721,6 @@ class MeanfuserModel(nn.Module):
         self._agent_trajectory_head = AgentTrajectoryHead(
             config.tf_d_model, horizon=int(config.trajectory_sampling.time_horizon / config.trajectory_sampling.interval_length)
         )
-        self._agent_state_head = AgentStateHead(config.tf_d_model)
         self.use_beyonddrive = os.environ.get("USE_BEYONDDRIVE", None)
 
     def encoder(self, features, targets):
@@ -891,8 +834,6 @@ class MeanfuserModel(nn.Module):
 
         meanflow_agent_output = dict(predictions)
         # predictions keys include trajectory [8, 8, 3], pred_trajectorys [8, 8, 8, 3], agent_trajectories_xy [8, 30, 8, 2]
-        meanflow_agent_output["agent_state_valid"] = predictions["agent_state_logit"].detach().sigmoid() > 0.5
-        # [8, 30]
         meanflow_loss, score_loss, gt_loss = self._meanflow_head(
             encoder_output, targets["trajectory"], agent_output=meanflow_agent_output
         )
@@ -900,8 +841,8 @@ class MeanfuserModel(nn.Module):
         agent_trajectory_metrics = _agent_trajectory_metrics(targets, predictions, self._config)
         agent_trajectory_loss = agent_trajectory_metrics["raw_loss"]
         # scalar
-        agent_state_metrics = _agent_state_metrics(targets, predictions)
-        agent_state_loss = agent_state_metrics["raw_loss"]
+        agent_valid_metrics = _agent_valid_metrics(targets, predictions)
+        agent_valid_loss = agent_valid_metrics["label_loss"]
         # scalar
         bev_semantic_loss, bev_semantic_map = self._semantic_map_head(
             encoder_output["bev_feature_upscale"], targets
@@ -929,8 +870,7 @@ class MeanfuserModel(nn.Module):
             self._config.meanflow_loss_weight * meanflow_loss
             + self._config.score_loss_weight * score_loss
             + self._config.trajectory_gt_loss_weight * gt_loss
-            + self._config.agent_trajectory_weight * agent_trajectory_loss
-            + self._config.agent_state_weight * agent_state_loss
+            + self._config.agent_trajectory_weight * (agent_trajectory_loss + agent_valid_loss)
             + self._config.bev_semantic_loss_weight * bev_semantic_loss
         )
         # scalar
@@ -942,13 +882,12 @@ class MeanfuserModel(nn.Module):
                 "score_loss": self._config.score_loss_weight * score_loss,
                 "trajectory_gt_loss": self._config.trajectory_gt_loss_weight * gt_loss,
                 "trajectory_raw_gt_loss": gt_loss,
-                "agent_trajectory_loss": self._config.agent_trajectory_weight * agent_trajectory_loss,
+                "agent_trajectory_loss": self._config.agent_trajectory_weight * (agent_trajectory_loss + agent_valid_loss),
                 "agent_raw_trajectory_loss": agent_trajectory_loss,
-                "agent_state_loss": self._config.agent_state_weight * agent_state_loss,
-                "agent_raw_state_loss": agent_state_loss,
-                "agent_state_xy_loss": agent_state_metrics["xy_loss"],
-                "agent_state_heading_loss": agent_state_metrics["heading_loss"],
-                "agent_state_label_loss": agent_state_metrics["label_loss"],
+                "agent_valid_loss": self._config.agent_trajectory_weight * agent_valid_loss,
+                "agent_raw_valid_loss": agent_valid_loss,
+                "agent_valid_precision": agent_valid_metrics["precision"],
+                "agent_valid_recall": agent_valid_metrics["recall"],
                 "agent_ade": agent_trajectory_metrics["ade"],
                 "agent_fde": agent_trajectory_metrics["fde"],
                 "agent_selected_count": agent_trajectory_metrics["selected_agent_count"],
@@ -976,15 +915,8 @@ class MeanfuserModel(nn.Module):
         # [8, 30, 128]
         agent_output = self._agent_trajectory_head(agent_head_input)
         # agent_output["agent_trajectories_xy"]  [8, 30, 8, 2]
-        agent_state_output = self._agent_state_head(agent_head_input)
-        # agent_state_output["agent_state_xy"]           [8, 30, 2]
-        # agent_state_output["agent_state_heading_vec"]  [8, 30, 2]
-        # agent_state_output["agent_state_heading"]      [8, 30]
-        # agent_state_output["agent_state_logit"]        [8, 30]
         results.update(agent_output)
-        results.update(agent_state_output)
-        results["agent_state_valid"] = agent_state_output["agent_state_logit"].sigmoid() > 0.5
-        # results["agent_state_valid"]  [8, 30]
+        # results["agent_valid"]  [8, 30]
 
         # Multi-modal Sample
         trajectorys = self._meanflow_head.sample(

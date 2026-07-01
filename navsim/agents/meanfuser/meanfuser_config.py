@@ -126,9 +126,7 @@ class MeanfuserConfig:
     use_row_wise_interaction: bool = False
     use_col_wise_interaction: bool = False
     qcnext_interaction_layers: int = 2
-    qcnext_num_freq_bands: int = 64
-    agent_trajectory_weight: float = 0.2
-    agent_state_weight: float = 0.2
+    agent_trajectory_weight: float = 1.0
     agent_supervision_mode: str = "near_interaction"
     agent_supervision_radius: float = 30.0
     agent_front_x_min: float = -5.0

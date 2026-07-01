@@ -31,39 +31,6 @@ class SinusoidalPosEmb(nn.Module):
         return emb
 
 
-class FourierEmbedding(nn.Module):
-    def __init__(self, input_dim: int, hidden_dim: int, num_freq_bands: int):
-        super().__init__()
-        self.input_dim = input_dim#3
-        self.freqs = nn.Embedding(input_dim, num_freq_bands)#3    64
-        self.mlps = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.Linear(num_freq_bands * 2 + 1, hidden_dim),
-                    nn.LayerNorm(hidden_dim),
-                    nn.ReLU(inplace=True),
-                    nn.Linear(hidden_dim, hidden_dim),
-                )
-                for _ in range(input_dim)
-            ]
-        )
-        self.to_out = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
-            nn.ReLU(inplace=True),
-            nn.Linear(hidden_dim, hidden_dim),
-        )
-
-    def forward(self, continuous_inputs: torch.Tensor) -> torch.Tensor:
-        x = continuous_inputs.unsqueeze(-1) * self.freqs.weight * 2 * math.pi
-        # [240, 3] -> [240, 3, 64]
-        x = torch.cat([x.cos(), x.sin(), continuous_inputs.unsqueeze(-1)], dim=-1)
-        # [240, 3, 64] -> [240, 3, 129]
-        embs = [self.mlps[i](x[:, i]) for i in range(self.input_dim)]
-        # 得到 3个 [240, 128]
-        return self.to_out(torch.stack(embs).sum(dim=0))
-        # [240, 128]  得到每个 agent 相对 ego 的几何关系 token
-
-
 class QCNextDenseAttentionLayer(nn.Module):
     def __init__(self, hidden_dim: int, num_heads: int, head_dim: int, dropout: float, has_pos_emb: bool):
         super().__init__()
@@ -161,15 +128,12 @@ class QCNextEgoAgentCrossAttentionLayer(nn.Module):
         self.to_q = nn.Linear(hidden_dim, head_dim * num_heads)
         self.to_k = nn.Linear(hidden_dim, head_dim * num_heads, bias=False)
         self.to_v = nn.Linear(hidden_dim, head_dim * num_heads)
-        self.to_k_r = nn.Linear(hidden_dim, head_dim * num_heads, bias=False)
-        self.to_v_r = nn.Linear(hidden_dim, head_dim * num_heads)
         self.to_s = nn.Linear(hidden_dim, head_dim * num_heads)
         self.to_g = nn.Linear(head_dim * num_heads + hidden_dim, head_dim * num_heads)
         self.to_out = nn.Linear(head_dim * num_heads, hidden_dim)
         self.attn_drop = nn.Dropout(dropout)
         self.ego_prenorm = nn.LayerNorm(hidden_dim)
         self.agent_prenorm = nn.LayerNorm(hidden_dim)
-        self.rel_prenorm = nn.LayerNorm(hidden_dim)
         self.attn_postnorm = nn.LayerNorm(hidden_dim)
         self.ff_prenorm = nn.LayerNorm(hidden_dim)
         self.ff_postnorm = nn.LayerNorm(hidden_dim)
@@ -184,7 +148,6 @@ class QCNextEgoAgentCrossAttentionLayer(nn.Module):
         self,
         ego_tokens: torch.Tensor,
         agent_tokens: torch.Tensor,
-        rel_emb: torch.Tensor,
         agent_valid: torch.Tensor,
     ) -> torch.Tensor:
         input_ego_tokens = ego_tokens
@@ -196,18 +159,12 @@ class QCNextEgoAgentCrossAttentionLayer(nn.Module):
         # [8, 8, 128]
         agent_norm = self.agent_prenorm(agent_tokens)
         # [8, 8, 30, 128]
-        rel_norm = self.rel_prenorm(rel_emb)
-        # [8, 8, 30, 128]
 
         q = self.to_q(ego_norm).view(batch_size, num_proposals, self.num_heads, self.head_dim)
         # [8, 8, 8, 16]
         k = self.to_k(agent_norm).view(batch_size, num_proposals, num_agents, self.num_heads, self.head_dim)
         # [8, 8, 30, 8, 16]
         v = self.to_v(agent_norm).view(batch_size, num_proposals, num_agents, self.num_heads, self.head_dim)
-        # [8, 8, 30, 8, 16]
-        k = k + self.to_k_r(rel_norm).view(batch_size, num_proposals, num_agents, self.num_heads, self.head_dim)
-        # [8, 8, 30, 8, 16]
-        v = v + self.to_v_r(rel_norm).view(batch_size, num_proposals, num_agents, self.num_heads, self.head_dim)
         # [8, 8, 30, 8, 16]
 
         sim = (q[:, :, None] * k).sum(dim=-1) * self.scale
@@ -281,15 +238,12 @@ class QCNextMeanFlowInteractionLayer(nn.Module):
             has_pos_emb=False,
         )
 
-    def forward(self, latent: torch.Tensor, row_r: Optional[torch.Tensor], token_valid: torch.Tensor) -> torch.Tensor:
+    def forward(self, latent: torch.Tensor, token_valid: torch.Tensor) -> torch.Tensor:
         batch_size, num_proposals, num_tokens, hidden_dim = latent.shape
         # latent [8, 8, 31, 128]
-        # row_r [8, 8, 30, 128]
         # token_valid [8, 31]
         if self.config.use_row_wise_interaction:
-            if row_r is None:
-                raise ValueError("row_r is required when row-wise interaction is enabled")
-            ego_tokens = self.row_attn(latent[:, :, 0], latent[:, :, 1:], row_r, token_valid[:, 1:])
+            ego_tokens = self.row_attn(latent[:, :, 0], latent[:, :, 1:], token_valid[:, 1:])
             # [8, 8, 128]
             latent = torch.cat([ego_tokens[:, :, None], latent[:, :, 1:]], dim=2)
             # [8, 8, 31, 128]
@@ -306,19 +260,6 @@ class QCNextMeanFlowInteraction(nn.Module):
         super().__init__()
         self.config = config
         self.mode_emb = nn.Embedding(config.num_proposals, config.tf_d_model)
-        self.agent_future_emb = nn.Sequential(
-            nn.Linear(HORIZON * 2, config.tf_d_model),
-            nn.LayerNorm(config.tf_d_model),
-            nn.SiLU(),
-            nn.Linear(config.tf_d_model, config.tf_d_model),
-        )
-        self.agent_state_emb = nn.Sequential(
-            nn.Linear(4, config.tf_d_model),
-            nn.LayerNorm(config.tf_d_model),
-            nn.SiLU(),
-            nn.Linear(config.tf_d_model, config.tf_d_model),
-        )
-        self.row_rel_emb = FourierEmbedding(3, config.tf_d_model, config.qcnext_num_freq_bands)
         self.layers = nn.ModuleList([QCNextMeanFlowInteractionLayer(config) for _ in range(config.qcnext_interaction_layers)])
         self.velocity_head = nn.Sequential(
             nn.LayerNorm(config.tf_d_model),
@@ -331,54 +272,17 @@ class QCNextMeanFlowInteraction(nn.Module):
         nn.init.zeros_(self.score_proj.weight)
         nn.init.zeros_(self.score_proj.bias)
 
-    @staticmethod
-    def _wrap_angle(angle: torch.Tensor) -> torch.Tensor:
-        return torch.atan2(angle.sin(), angle.cos())
-
-    def _build_row_relative_embeddings(
-        self,
-        agent_state_xy: torch.Tensor,
-        agent_heading: torch.Tensor,
-        batch_size: int,
-        num_proposals: int,
-    ) -> torch.Tensor:
-        num_agents = agent_state_xy.shape[1]
-        # 30
-        hidden_dim = self.config.tf_d_model
-        # 128
-        x = agent_state_xy[..., 0]
-        # [8, 30]
-        y = agent_state_xy[..., 1]
-        # [8, 30]
-        distance = torch.sqrt(x * x + y * y + 1e-6)
-        # [8, 30]
-        bearing = torch.atan2(y, x)
-        # [8, 30]
-        ego_to_agent = torch.stack([distance, bearing, self._wrap_angle(agent_heading)], dim=-1)
-        # [8, 30, 3]
-        #   distance,      # ego 到 agent 的距离
-        #   bearing,       # ego 看 agent 的方向
-        #   agent_heading  # agent 自身朝向
-        ego_to_agent_emb = self.row_rel_emb(ego_to_agent.reshape(batch_size * num_agents, 3)).view(
-            batch_size, num_agents, hidden_dim
-        )
-        # [240, 3] -> [8, 30, 128]
-        return ego_to_agent_emb[:, None].expand(batch_size, num_proposals, num_agents, hidden_dim)
-        # [8, 8, 30, 128]
-
     def forward(
         self,
         mode_latent: torch.Tensor,
         agent_query: torch.Tensor,
         agent_future_xy: torch.Tensor,
-        agent_state_xy: torch.Tensor,
-        agent_state_heading_vec: torch.Tensor,
         agent_valid: torch.Tensor,
         batch_size: int,
         num_proposals: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if agent_query is None or agent_future_xy is None or agent_state_xy is None or agent_state_heading_vec is None:
-            raise ValueError("QCNextMeanFlowInteraction requires agent query, future trajectory, and current state")
+        if agent_query is None or agent_valid is None:
+            raise ValueError("QCNextMeanFlowInteraction requires agent query and valid mask")
 
         hidden_dim = mode_latent.shape[-1]
         # 128
@@ -389,13 +293,7 @@ class QCNextMeanFlowInteraction(nn.Module):
         ego_tokens = ego_tokens + self.mode_emb.weight[None]
         # [8, 8, 128]
 
-        future_emb = self.agent_future_emb(agent_future_xy.detach().reshape(batch_size, num_agents, HORIZON * 2))
-        # [8, 30, 8, 2] -> [8, 30, 16] -> [8, 30, 128]
-        state_input = torch.cat([agent_state_xy.detach(), agent_state_heading_vec.detach()], dim=-1)
-        # [8, 30, 2] + [8, 30, 2] -> [8, 30, 4]
-        state_emb = self.agent_state_emb(state_input)
-        # [8, 30, 128]
-        agent_content = agent_query.detach() + future_emb + state_emb
+        agent_content = agent_query.detach()
         # [8, 30, 128]
         agent_tokens = agent_content[:, None].expand(batch_size, num_proposals, num_agents, hidden_dim)
         # [8, 30, 128] -> [8, 8, 30, 128]
@@ -404,21 +302,13 @@ class QCNextMeanFlowInteraction(nn.Module):
         latent = torch.cat([ego_tokens[:, :, None], agent_tokens], dim=2)
         # [8, 8, 1, 128] + [8, 8, 30, 128] -> [8, 8, 31, 128]
 
-        row_r = None
-        if self.config.use_row_wise_interaction:
-            agent_heading = torch.atan2(agent_state_heading_vec[..., 1], agent_state_heading_vec[..., 0])
-            # [8, 30]
-            row_r = self._build_row_relative_embeddings(
-                agent_state_xy.detach(), agent_heading.detach(), batch_size, num_proposals
-            )
-            # [8, 8, 30, 128]
         ego_valid = torch.ones(batch_size, 1, dtype=torch.bool, device=agent_valid.device)
         # [8, 1]
         token_valid = torch.cat([ego_valid, agent_valid.bool()], dim=1)
         # [8, 1] + [8, 30] -> [8, 31]
 
         for layer in self.layers:
-            latent = layer(latent, row_r, token_valid)
+            latent = layer(latent, token_valid)
             # [8, 8, 31, 128]
 
         ego_tokens = latent[:, :, 0]
@@ -525,8 +415,6 @@ class SimpleDiffusionTransformer(nn.Module):
         context_query=None,
         agent_tokens=None,
         agent_future_xy=None,
-        agent_state_xy=None,
-        agent_state_heading_vec=None,
         agent_valid=None,
         batch_size=None,
         num_proposals=None,
@@ -623,8 +511,6 @@ class SimpleDiffusionTransformer(nn.Module):
             trajectory_proposal_feature,
             agent_tokens,
             agent_future_xy,
-            agent_state_xy,
-            agent_state_heading_vec,
             agent_valid,
             batch_size,
             num_proposals,
@@ -633,8 +519,6 @@ class SimpleDiffusionTransformer(nn.Module):
         #   trajectory_proposal_feature [64, 128]
         #   agent_tokens [8, 30, 128]
         #   agent_future_xy [8, 30, 8, 2]
-        #   agent_state_xy [8, 30, 2]
-        #   agent_state_heading_vec [8, 30, 2]
         #   agent_valid [8, 30]
         # 输出:
         #   velocity_pred [64, 8, 4]
@@ -651,13 +535,24 @@ class AgentTrajectoryHead(nn.Module):
             nn.ReLU(inplace=True),
             nn.Linear(d_model, horizon * 2),
         )
+        self._mlp_valid = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.ReLU(inplace=True),
+            nn.Linear(d_model, 1),
+        )
 
     def forward(self, context_query: torch.Tensor) -> Dict[str, torch.Tensor]:
         batch_size, num_agents, _ = context_query.shape
         # [8, 30, 128]
         agent_trajectories_xy = self._mlp_trajectory(context_query).view(batch_size, num_agents, self._horizon, 2)
         # [8, 30, 128] -> [8, 30, 16] -> [8, 30, 8, 2]
-        return {"agent_trajectories_xy": agent_trajectories_xy}
+        agent_valid_logit = self._mlp_valid(context_query).squeeze(-1)
+        # [8, 30, 128] -> [8, 30]
+        return {
+            "agent_trajectories_xy": agent_trajectories_xy,
+            "agent_valid_logit": agent_valid_logit,
+            "agent_valid": agent_valid_logit.sigmoid() > 0.5,
+        }
 
 
 class SemanticMapHead(nn.Module):
