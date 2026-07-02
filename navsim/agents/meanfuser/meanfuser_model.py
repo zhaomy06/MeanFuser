@@ -1,7 +1,7 @@
 import math
 import os
 import pickle
-from typing import Dict
+from typing import Dict, Optional
 import numpy as np
 import torch
 import torch.nn as nn
@@ -14,13 +14,382 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from navsim.agents.meanfuser.meanfuser_config import MeanfuserConfig
 from navsim.agents.meanfuser.utils import cumsum_traj, diff_traj
 from navsim.agents.meanfuser.utils import HORIZON, ACTION_DIM_DELTA, ACTION_DIM_ORI
-from navsim.agents.meanfuser.utils import BoundingBox2DIndex
-from navsim.agents.meanfuser.modules import (
-    AgentTrajectoryHead,
-    SemanticMapHead,
-    SimpleDiffusionTransformer,
-)
 from navsim.agents.meanfuser.meanfuser_backbone import ResNetBackbone
+
+
+class SinusoidalPosEmb(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, x):
+        device = x.device
+        half_dim = self.dim // 2
+        emb = math.log(10000) / (half_dim - 1)
+        emb = torch.exp(torch.arange(half_dim, device=device) * -emb)
+        emb = x[:, None] * emb[None, :]
+        return torch.cat((emb.sin(), emb.cos()), dim=-1)
+
+
+class QCNextDenseAttentionLayer(nn.Module):
+    def __init__(self, hidden_dim: int, num_heads: int, head_dim: int, dropout: float, has_pos_emb: bool):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+        self.has_pos_emb = has_pos_emb
+        self.scale = head_dim ** -0.5
+
+        self.to_q = nn.Linear(hidden_dim, head_dim * num_heads)
+        self.to_k = nn.Linear(hidden_dim, head_dim * num_heads, bias=False)
+        self.to_v = nn.Linear(hidden_dim, head_dim * num_heads)
+        if has_pos_emb:
+            self.to_k_r = nn.Linear(hidden_dim, head_dim * num_heads, bias=False)
+            self.to_v_r = nn.Linear(hidden_dim, head_dim * num_heads)
+            self.attn_prenorm_r = nn.LayerNorm(hidden_dim)
+        self.to_s = nn.Linear(hidden_dim, head_dim * num_heads)
+        self.to_g = nn.Linear(head_dim * num_heads + hidden_dim, head_dim * num_heads)
+        self.to_out = nn.Linear(head_dim * num_heads, hidden_dim)
+        self.attn_drop = nn.Dropout(dropout)
+        self.attn_prenorm_x = nn.LayerNorm(hidden_dim)
+        self.attn_postnorm = nn.LayerNorm(hidden_dim)
+        self.ff_prenorm = nn.LayerNorm(hidden_dim)
+        self.ff_postnorm = nn.LayerNorm(hidden_dim)
+        self.ff_mlp = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim * 4),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 4, hidden_dim),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        r: Optional[torch.Tensor] = None,
+        valid_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        batch_size, num_tokens, hidden_dim = x.shape
+        x_norm = self.attn_prenorm_x(x)
+        q = self.to_q(x_norm).view(batch_size, num_tokens, self.num_heads, self.head_dim)
+        k = self.to_k(x_norm).view(batch_size, num_tokens, self.num_heads, self.head_dim)
+        v = self.to_v(x_norm).view(batch_size, num_tokens, self.num_heads, self.head_dim)
+
+        k_pair = k[:, None].expand(-1, num_tokens, -1, -1, -1)
+        v_pair = v[:, None].expand(-1, num_tokens, -1, -1, -1)
+        if self.has_pos_emb and r is not None:
+            r = self.attn_prenorm_r(r)
+            k_pair = k_pair + self.to_k_r(r).view(batch_size, num_tokens, num_tokens, self.num_heads, self.head_dim)
+            v_pair = v_pair + self.to_v_r(r).view(batch_size, num_tokens, num_tokens, self.num_heads, self.head_dim)
+
+        sim = (q[:, :, None] * k_pair).sum(dim=-1) * self.scale
+        if valid_mask is not None:
+            src_mask = valid_mask[:, None, :, None]
+            dst_mask = valid_mask[:, :, None, None]
+            sim = sim.masked_fill(~src_mask, -1e4)
+            sim = sim.masked_fill(~dst_mask, -1e4)
+        attn = torch.softmax(sim, dim=2)
+        attn = self.attn_drop(attn)
+        message = (v_pair * attn[..., None]).sum(dim=2).reshape(batch_size, num_tokens, -1)
+
+        gate = torch.sigmoid(self.to_g(torch.cat([message, x_norm], dim=-1)))
+        attn_out = message + gate * (self.to_s(x_norm) - message)
+        x = x + self.attn_postnorm(self.to_out(attn_out))
+        x = x + self.ff_postnorm(self.ff_mlp(self.ff_prenorm(x)))
+        return x
+
+
+class QCNextEgoAgentCrossAttentionLayer(nn.Module):
+    def __init__(self, hidden_dim: int, num_heads: int, head_dim: int, dropout: float):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+        self.scale = head_dim ** -0.5
+
+        self.to_q = nn.Linear(hidden_dim, head_dim * num_heads)
+        self.to_k = nn.Linear(hidden_dim, head_dim * num_heads, bias=False)
+        self.to_v = nn.Linear(hidden_dim, head_dim * num_heads)
+        self.to_s = nn.Linear(hidden_dim, head_dim * num_heads)
+        self.to_g = nn.Linear(head_dim * num_heads + hidden_dim, head_dim * num_heads)
+        self.to_out = nn.Linear(head_dim * num_heads, hidden_dim)
+        self.attn_drop = nn.Dropout(dropout)
+        self.ego_prenorm = nn.LayerNorm(hidden_dim)
+        self.agent_prenorm = nn.LayerNorm(hidden_dim)
+        self.attn_postnorm = nn.LayerNorm(hidden_dim)
+        self.ff_prenorm = nn.LayerNorm(hidden_dim)
+        self.ff_postnorm = nn.LayerNorm(hidden_dim)
+        self.ff_mlp = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim * 4),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 4, hidden_dim),
+        )
+
+    def forward(
+        self,
+        ego_tokens: torch.Tensor,
+        agent_tokens: torch.Tensor,
+        agent_valid: torch.Tensor,
+    ) -> torch.Tensor:
+        input_ego_tokens = ego_tokens
+        batch_size, num_proposals, hidden_dim = ego_tokens.shape
+        num_agents = agent_tokens.shape[2]
+        ego_norm = self.ego_prenorm(ego_tokens)
+        agent_norm = self.agent_prenorm(agent_tokens)
+
+        q = self.to_q(ego_norm).view(batch_size, num_proposals, self.num_heads, self.head_dim)
+        k = self.to_k(agent_norm).view(batch_size, num_proposals, num_agents, self.num_heads, self.head_dim)
+        v = self.to_v(agent_norm).view(batch_size, num_proposals, num_agents, self.num_heads, self.head_dim)
+
+        sim = (q[:, :, None] * k).sum(dim=-1) * self.scale
+        sim = sim.masked_fill(~agent_valid[:, None, :, None].bool(), -1e4)
+        attn = torch.softmax(sim, dim=2)
+        attn = self.attn_drop(attn)
+        message = (v * attn[..., None]).sum(dim=2).reshape(batch_size, num_proposals, -1)
+
+        gate = torch.sigmoid(self.to_g(torch.cat([message, ego_norm], dim=-1)))
+        attn_out = message + gate * (self.to_s(ego_norm) - message)
+        ego_tokens = ego_tokens + self.attn_postnorm(self.to_out(attn_out))
+        ego_tokens = ego_tokens + self.ff_postnorm(self.ff_mlp(self.ff_prenorm(ego_tokens)))
+        has_valid_agent = agent_valid.bool().any(dim=1).view(batch_size, 1, 1)
+        return torch.where(has_valid_agent, ego_tokens, input_ego_tokens)
+
+
+class QCNextMeanFlowInteractionLayer(nn.Module):
+    def __init__(self, config: MeanfuserConfig):
+        super().__init__()
+        head_dim = config.tf_d_model // config.decoder_nhead
+        self.config = config
+        self.row_attn = QCNextEgoAgentCrossAttentionLayer(
+            config.tf_d_model,
+            config.decoder_nhead,
+            head_dim,
+            config.tf_dropout,
+        )
+        self.col_attn = QCNextDenseAttentionLayer(
+            config.tf_d_model,
+            config.decoder_nhead,
+            head_dim,
+            config.tf_dropout,
+            has_pos_emb=False,
+        )
+
+    def forward(self, latent: torch.Tensor, token_valid: torch.Tensor) -> torch.Tensor:
+        if self.config.use_row_wise_interaction:
+            ego_tokens = self.row_attn(latent[:, :, 0], latent[:, :, 1:], token_valid[:, 1:])
+            latent = torch.cat([ego_tokens[:, :, None], latent[:, :, 1:]], dim=2)
+        if self.config.use_col_wise_interaction:
+            ego_tokens = self.col_attn(latent[:, :, 0], None, None)
+            latent = torch.cat([ego_tokens[:, :, None], latent[:, :, 1:]], dim=2)
+        return latent
+
+
+class QCNextMeanFlowInteraction(nn.Module):
+    def __init__(self, config: MeanfuserConfig):
+        super().__init__()
+        self.config = config
+        self.mode_emb = nn.Embedding(config.num_proposals, config.tf_d_model)
+        self.layers = nn.ModuleList([QCNextMeanFlowInteractionLayer(config) for _ in range(config.qcnext_interaction_layers)])
+        self.velocity_head = nn.Sequential(
+            nn.LayerNorm(config.tf_d_model),
+            nn.Linear(config.tf_d_model, config.tf_d_ffn),
+            nn.SiLU(),
+            nn.Linear(config.tf_d_ffn, HORIZON * ACTION_DIM_DELTA),
+        )
+
+    def forward(
+        self,
+        mode_latent: torch.Tensor,
+        agent_tokens: torch.Tensor,
+        agent_valid: torch.Tensor,
+        batch_size: int,
+        num_proposals: int,
+    ) -> torch.Tensor:
+        if agent_tokens is None or agent_valid is None:
+            raise ValueError("QCNextMeanFlowInteraction requires GT agent tokens and valid mask")
+
+        hidden_dim = mode_latent.shape[-1]
+        num_agents = agent_tokens.shape[1]
+        ego_tokens = mode_latent.view(batch_size, num_proposals, hidden_dim)
+        ego_tokens = ego_tokens + self.mode_emb.weight[None]
+
+        agent_tokens = agent_tokens[:, None].expand(batch_size, num_proposals, num_agents, hidden_dim)
+        agent_tokens = agent_tokens + self.mode_emb.weight[None, :, None]
+        latent = torch.cat([ego_tokens[:, :, None], agent_tokens], dim=2)
+
+        ego_valid = torch.ones(batch_size, 1, dtype=torch.bool, device=agent_valid.device)
+        token_valid = torch.cat([ego_valid, agent_valid.bool()], dim=1)
+
+        for layer in self.layers:
+            latent = layer(latent, token_valid)
+
+        ego_tokens = latent[:, :, 0]
+        return self.velocity_head(ego_tokens).view(batch_size * num_proposals, HORIZON, ACTION_DIM_DELTA)
+
+
+class SimpleDiffusionTransformer(nn.Module):
+    def __init__(self, config, input_dim, obs_len):
+        super().__init__()
+        d_model = config.tf_d_model
+        nhead = config.decoder_nhead
+        d_ffn = config.tf_d_ffn
+        dp_nlayers = config.decoder_layers
+
+        self.blocks = nn.ModuleList(
+            [
+                nn.TransformerDecoder(
+                    nn.TransformerDecoderLayer(
+                        d_model, nhead, d_ffn, dropout=0.0, batch_first=True
+                    ),
+                    dp_nlayers,
+                )
+            ]
+        )
+        self.input_emb = nn.Linear(input_dim, d_model)
+        self.time_t_emb = SinusoidalPosEmb(d_model)
+        self.time_r_emb = SinusoidalPosEmb(d_model)
+        self.ln_f = nn.LayerNorm(d_model)
+        self.cond_pos_emb = nn.Parameter(torch.zeros(1, obs_len + 1, d_model))
+        self.pos_emb = nn.Parameter(torch.zeros(1, 1, d_model))
+        self.apply(self._init_weights)
+        self.interaction_model = QCNextMeanFlowInteraction(config)
+        self.num_proposals = config.num_proposals
+
+    def _init_weights(self, module):
+        ignore_types = (
+            nn.Dropout,
+            SinusoidalPosEmb,
+            nn.TransformerEncoderLayer,
+            nn.TransformerDecoderLayer,
+            nn.TransformerEncoder,
+            nn.TransformerDecoder,
+            nn.SiLU,
+            nn.Mish,
+            nn.Sequential,
+        )
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if isinstance(module, nn.Linear) and module.bias is not None:
+                torch.nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.ModuleList):
+            for submodule in module:
+                self._init_weights(submodule)
+        elif isinstance(module, nn.MultiheadAttention):
+            for name in ["in_proj_weight", "q_proj_weight", "k_proj_weight", "v_proj_weight"]:
+                weight = getattr(module, name)
+                if weight is not None:
+                    torch.nn.init.normal_(weight, mean=0.0, std=0.02)
+            for name in ["in_proj_bias", "bias_k", "bias_v"]:
+                bias = getattr(module, name)
+                if bias is not None:
+                    torch.nn.init.zeros_(bias)
+        elif isinstance(module, nn.LayerNorm):
+            torch.nn.init.zeros_(module.bias)
+            torch.nn.init.ones_(module.weight)
+        elif isinstance(module, SimpleDiffusionTransformer):
+            torch.nn.init.normal_(module.pos_emb, mean=0.0, std=0.02)
+        elif isinstance(module, ignore_types):
+            pass
+        else:
+            raise RuntimeError("Unaccounted module {}".format(module))
+
+    def forward(
+        self,
+        sample,
+        time_r,
+        time_t,
+        bev_query=None,
+        context_query=None,
+        agent_tokens=None,
+        agent_valid=None,
+        batch_size=None,
+        num_proposals=None,
+        training=True,
+    ):
+        B, horizon, dim = sample.shape
+        sample = sample.view(B, -1).float()
+        input_emb = self.input_emb(sample)
+
+        timesteps_t = time_t
+        timesteps_r = time_r
+        if not torch.is_tensor(timesteps_t):
+            timesteps_t = torch.tensor([timesteps_t], dtype=torch.long, device=sample.device)
+            timesteps_r = torch.tensor([timesteps_r], dtype=torch.long, device=sample.device)
+        elif torch.is_tensor(timesteps_t) and len(timesteps_t.shape) == 0:
+            timesteps_t = timesteps_t[None].to(sample.device)
+            timesteps_r = timesteps_r[None].to(sample.device)
+        timesteps_t = timesteps_t.expand(sample.shape[0])
+        timesteps_r = timesteps_r.expand(sample.shape[0])
+
+        time_t_emb = self.time_t_emb(timesteps_t).unsqueeze(1)
+        time_r_emb = self.time_r_emb(timesteps_t - timesteps_r).unsqueeze(1)
+        time_emb = time_t_emb + time_r_emb
+
+        cond_embeddings = time_emb
+        if bev_query is not None:
+            cond_embeddings = torch.cat([time_emb, bev_query], dim=1)
+        if context_query is not None:
+            cond_embeddings = torch.cat([cond_embeddings, context_query], dim=1)
+        c = cond_embeddings + self.cond_pos_emb[:, : cond_embeddings.shape[1], :]
+
+        x = input_emb.unsqueeze(1) + self.pos_emb[:, :1, :]
+        for block in self.blocks:
+            if isinstance(block, nn.MultiheadAttention):
+                x = block(x, c, c)[0]
+            elif isinstance(block, nn.TransformerDecoder):
+                x = block(tgt=x, memory=c)
+            else:
+                raise ValueError(f"Unknown block type: {type(block)}")
+        trajectory_proposal_feature = self.ln_f(x).flatten(1)
+        if num_proposals is None:
+            num_proposals = self.num_proposals
+        if batch_size is None:
+            batch_size = B // num_proposals
+        return self.interaction_model(
+            trajectory_proposal_feature,
+            agent_tokens,
+            agent_valid,
+            batch_size,
+            num_proposals,
+        )
+
+
+class SemanticMapHead(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self._config = config
+        self._bev_semantic_head = nn.Sequential(
+            nn.Conv2d(
+                config.bev_features_channels,
+                config.bev_features_channels,
+                kernel_size=(3, 3),
+                stride=1,
+                padding=(1, 1),
+                bias=True,
+            ),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(
+                config.bev_features_channels,
+                config.num_bev_classes,
+                kernel_size=(1, 1),
+                stride=1,
+                padding=0,
+                bias=True,
+            ),
+            nn.Upsample(
+                size=(
+                    config.lidar_resolution_height // 2,
+                    config.lidar_resolution_width,
+                ),
+                mode="bilinear",
+                align_corners=False,
+            ),
+        )
+
+    def forward(self, bev_feature, targets):
+        bev_semantic_map = self._bev_semantic_head(bev_feature)
+        bev_semantic_loss = F.cross_entropy(
+            bev_semantic_map, targets["bev_semantic_map"].long()
+        )
+        return bev_semantic_loss, bev_semantic_map
 
 
 class MeanFlowHead(nn.Module):
@@ -63,11 +432,6 @@ class MeanFlowHead(nn.Module):
             input_dim=ACTION_DIM_DELTA * HORIZON,
             obs_len=1024 + 30,
         )
-        self.score_head = nn.Sequential(
-            nn.Linear(config.tf_d_model, config.tf_d_model),
-            nn.SiLU(),
-            nn.Linear(config.tf_d_model, 1),
-        )
         self.config = config
 
         assert jvp_api in [
@@ -95,18 +459,6 @@ class MeanFlowHead(nn.Module):
             self.gaussian_std = nn.Parameter(
                 mean_std["center_std"], requires_grad=False
             )# [8, 4]
-
-    @staticmethod
-    def _last_mode_latent(latent: torch.Tensor) -> torch.Tensor:
-        if latent.dim() == 3:
-            return latent[-1]
-        if latent.dim() == 2:
-            return latent
-        raise ValueError(f"Unsupported mode latent shape: {latent.shape}")
-
-    @staticmethod
-    def _agent_tokens(outputs: Dict[str, torch.Tensor]) -> torch.Tensor:
-        return outputs.get("agent_query", outputs.get("context_query", None))
 
     def sample_time_steps(self, batch_size, device):
         """Sample time steps (r, t) according to the configured sampler"""
@@ -226,10 +578,8 @@ class MeanFlowHead(nn.Module):
         # [8, 1024, 128] -> [64, 1024, 128]
         context_query = outputs.get("context_query", None)
         # [8, 30, 128]
-        agent_tokens = self._agent_tokens(outputs)
+        agent_tokens = None if agent_output is None else agent_output.get("agent_tokens", None)
         # [8, 30, 128]
-        agent_future_xy = None if agent_output is None else agent_output.get("agent_trajectories_xy", None)
-        # [8, 30, 8, 2]
         agent_valid = None if agent_output is None else agent_output.get("agent_valid", None)
         # [8, 30]
         if context_query is not None:
@@ -264,14 +614,13 @@ class MeanFlowHead(nn.Module):
         # [64, 8, 4]
 
         def fn_current(z, cur_r, cur_t):
-            velocity, score_latent = self.model(
+            velocity = self.model(
                 z,
                 cur_r.view(-1),
                 cur_t.view(-1),
                 bev_query,
                 context_query,
                 agent_tokens,
-                agent_future_xy,
                 agent_valid,
                 batch_size,
                 num_proposals,
@@ -311,22 +660,6 @@ class MeanFlowHead(nn.Module):
             # u [64, 8, 4], dudt [64, 8, 4]
 
         velocity = u
-        # Re-run model only to obtain score_latent; trajectory decoding uses the same velocity as MeanFlow loss.
-        _, score_latent = self.model(
-            z_t,
-            r.view(-1),
-            t.view(-1),
-            bev_query,
-            context_query,
-            agent_tokens,
-            agent_future_xy,
-            agent_valid,
-            batch_size,
-            num_proposals,
-        )
-        score_latent = self._last_mode_latent(score_latent)
-        # velocity [64, 8, 4], score_latent [64, 128]
-
         v_pred = u + (t - r) * dudt.detach()
         # v_pred的含义是在t时刻的瞬时速度，与r无关
         # [64, 8, 4]
@@ -351,11 +684,6 @@ class MeanFlowHead(nn.Module):
         winner_decoded = proposal_ade.detach().argmin(dim=1)
         # [8]
 
-        scores = self.score_head(score_latent).view(batch_size, num_proposals)
-        # [64, 128] -> [8, 8]
-        score_loss = F.cross_entropy(scores, winner_decoded)
-        # scalar
-
         batch_idx = torch.arange(batch_size, device=device)
         # [8]
         selected_traj = traj_pred[batch_idx, winner_decoded]
@@ -363,7 +691,7 @@ class MeanFlowHead(nn.Module):
         gt_loss = F.l1_loss(selected_traj[..., :2], trajectories[..., :2])
         # scalar
 
-        return meanflow_loss, score_loss, gt_loss
+        return meanflow_loss, gt_loss
 
     @torch.no_grad()
     def sample(self, encoder_output, gt_trajectorys=None, agent_output=None):
@@ -373,10 +701,8 @@ class MeanFlowHead(nn.Module):
         # [8, 1024, 128]
         context_query = encoder_output.get("context_query", None)
         # [8, 30, 128]
-        agent_tokens = self._agent_tokens(encoder_output)
+        agent_tokens = None if agent_output is None else agent_output.get("agent_tokens", None)
         # [8, 30, 128]
-        agent_future_xy = None if agent_output is None else agent_output.get("agent_trajectories_xy", None)
-        # [8, 30, 8, 2]
         agent_valid = None if agent_output is None else agent_output.get("agent_valid", None)
         # [8, 30]
         device = bev_query.device
@@ -433,21 +759,19 @@ class MeanFlowHead(nn.Module):
             # [64]
             t = torch.ones(BS * NUM_PROPOSALS, device=device)
             # [64]
-            u, score_latent = self.model(
+            u = self.model(
                 e,
                 r,
                 t,
                 bev_query,
                 context_query,
                 agent_tokens,
-                agent_future_xy,
                 agent_valid,
                 BS,
                 NUM_PROPOSALS,
                 training=True,
             )
-            score_latent = self._last_mode_latent(score_latent)
-            # u [64, 8, 4], score_latent [64, 128]
+            # u [64, 8, 4]
             x0 = e - u
             # [64, 8, 4]
 
@@ -470,21 +794,19 @@ class MeanFlowHead(nn.Module):
                 r = torch.full((BS * NUM_PROPOSALS,), t_next, device=device)
                 # [64]
 
-                u, score_latent = self.model(
+                u = self.model(
                     z,
                     r,
                     t,
                     bev_query,
                     context_query,
                     agent_tokens,
-                    agent_future_xy,
                     agent_valid,
                     BS,
                     NUM_PROPOSALS,
                     training=True,
                 )
-                score_latent = self._last_mode_latent(score_latent)
-                # u [64, 8, 4], score_latent [64, 128]
+                # u [64, 8, 4]
                 # Update z: z_r = z_t - (t-r)*u(z_t, r, t)
                 z = z - (t_cur - t_next) * u
                 # [64, 8, 4]
@@ -505,169 +827,23 @@ class MeanFlowHead(nn.Module):
             BS, NUM_PROPOSALS, HORIZON, ACTION_DIM_ORI
         )
         # [8, 8, 8, 3]
-        scores = self.score_head(score_latent).view(BS, NUM_PROPOSALS)
-        # [8, 8]
-        best_idx = scores.argmax(dim=1)
-        # [8]
+        if gt_trajectorys is None:
+            best_idx = torch.zeros(BS, dtype=torch.long, device=device)
+        else:
+            proposal_ade = (
+                (result["pred_trajectorys"][..., :2] - gt_trajectorys[:, None, :, :2].to(device)).norm(dim=-1).mean(dim=-1)
+            )
+            best_idx = proposal_ade.argmin(dim=1)
         batch_idx = torch.arange(BS, device=device)
         # [8]
-        result["scores"] = scores
-        # [8, 8]
+        result["ade_oracle_index"] = best_idx
+        # [8]
         result["diff_trajectory"] = result["pred_diff_traj"][batch_idx, best_idx]
         # [8, 8, 4]
         result["trajectory"] = result["pred_trajectorys"][batch_idx, best_idx]
         # [8, 8, 3]
 
         return result
-
-
-def _agent_trajectory_loss(
-    targets: Dict[str, torch.Tensor], predictions: Dict[str, torch.Tensor], config: MeanfuserConfig
-) -> torch.Tensor:
-    return _agent_trajectory_metrics(targets, predictions, config)["raw_loss"]
-
-
-def _agent_trajectory_metrics(
-    targets: Dict[str, torch.Tensor], predictions: Dict[str, torch.Tensor], config: MeanfuserConfig
-) -> Dict[str, torch.Tensor]:
-    gt_states = targets["agent_states"]
-    # [8, 30, state_dim]
-    gt_agent_valid = targets["agent_labels"]
-    # [8, 30]
-    gt_trajectories_xy = targets["agent_trajectories"][..., :2]
-    # [8, 30, 8, 2]
-    gt_step_valid = targets["agent_trajectory_labels"]
-    # [8, 30, 8]
-    pred_trajectories_xy = predictions["agent_trajectories_xy"]
-    # [8, 30, 8, 2]
-
-    valid_steps = gt_step_valid.sum(dim=-1)
-    # [8, 30]
-    selected_agent = torch.logical_and(gt_agent_valid, valid_steps >= config.agent_min_valid_steps)
-    # [8, 30]
-    if config.latent:
-        rad_to_ego = torch.arctan2(
-            gt_states[..., BoundingBox2DIndex.Y],
-            gt_states[..., BoundingBox2DIndex.X],
-        )
-        # [8, 30]
-        in_latent_rad_thresh = torch.logical_and(
-            -config.latent_rad_thresh <= rad_to_ego,
-            rad_to_ego <= config.latent_rad_thresh,
-        )
-        # [8, 30]
-        selected_agent = torch.logical_and(in_latent_rad_thresh, selected_agent)
-        # [8, 30]
-
-    if config.agent_supervision_mode == "all":
-        pass
-    elif config.agent_supervision_mode == "near_front":
-        agent_x = gt_states[..., BoundingBox2DIndex.X]
-        # [8, 30]
-        agent_y = gt_states[..., BoundingBox2DIndex.Y]
-        # [8, 30]
-        current_distance = torch.linalg.norm(gt_states[..., BoundingBox2DIndex.POINT], dim=-1)
-        # [8, 30]
-        near_mask = current_distance <= config.agent_supervision_radius
-        # [8, 30]
-        front_mask = torch.logical_and(
-            agent_x >= config.agent_front_x_min,
-            agent_y.abs() <= config.agent_front_y_abs,
-        )
-        # [8, 30]
-        selected_agent = selected_agent & near_mask & front_mask
-        # [8, 30]
-    elif config.agent_supervision_mode == "near_interaction":
-        ego_xy = targets["trajectory"][..., :2]
-        # [8, 8, 2]
-        current_distance = torch.linalg.norm(gt_states[..., BoundingBox2DIndex.POINT], dim=-1)
-        # [8, 30]
-        near_mask = current_distance <= config.agent_supervision_radius
-        # [8, 30]
-        future_distance = torch.linalg.norm(ego_xy[:, None, :, :] - gt_trajectories_xy, dim=-1)
-        # [8, 30, 8]
-        future_distance = future_distance.masked_fill(~gt_step_valid, 1e6)
-        # [8, 30, 8]
-        min_future_distance = future_distance.amin(dim=-1)
-        # [8, 30]
-        interaction_mask = min_future_distance <= config.agent_interaction_distance
-        # [8, 30]
-        selected_agent = selected_agent & near_mask & interaction_mask
-        # [8, 30]
-    else:
-        raise ValueError(f"Unsupported agent supervision mode: {config.agent_supervision_mode}")
-
-    valid_mask = torch.logical_and(gt_step_valid, selected_agent[..., None]).unsqueeze(-1)
-    # [8, 30, 8, 1]
-    valid_count = valid_mask.sum() * gt_trajectories_xy.shape[-1]
-    # scalar
-    selected_agent_count = selected_agent.sum()
-    # scalar
-    valid_point_count = valid_mask.squeeze(-1).sum()
-    # scalar
-    if valid_count == 0:
-        zero = pred_trajectories_xy.sum() * 0.0
-        # scalar
-        return {
-            "raw_loss": zero,
-            "ade": zero,
-            "fde": zero,
-            "selected_agent_count": selected_agent_count.float(),
-            "valid_point_count": valid_point_count.float(),
-        }
-
-    l1_loss = (pred_trajectories_xy - gt_trajectories_xy).abs() * valid_mask.float()
-    # [8, 30, 8, 2]
-    raw_loss = l1_loss.sum() / valid_count.clamp(min=1)
-    # scalar
-
-    displacement_error = torch.linalg.norm(pred_trajectories_xy - gt_trajectories_xy, dim=-1)
-    # [8, 30, 8]
-    valid_step_mask = valid_mask.squeeze(-1)
-    # [8, 30, 8]
-    ade = (displacement_error * valid_step_mask.float()).sum() / valid_point_count.clamp(min=1)
-    # scalar
-
-    last_valid_indices = valid_steps.clamp(min=1).long() - 1
-    # [8, 30]
-    fde_per_agent = displacement_error.gather(-1, last_valid_indices.unsqueeze(-1)).squeeze(-1)
-    # [8, 30]
-    fde = (fde_per_agent * selected_agent.float()).sum() / selected_agent_count.clamp(min=1)
-    # scalar
-
-    return {
-        "raw_loss": raw_loss,
-        "ade": ade,
-        "fde": fde,
-        "selected_agent_count": selected_agent_count.float(),
-        "valid_point_count": valid_point_count.float(),
-    }
-
-
-def _agent_valid_metrics(targets: Dict[str, torch.Tensor], predictions: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-    gt_valid = targets["agent_labels"].bool()
-    # [8, 30]
-    pred_logit = predictions["agent_valid_logit"]
-    # [8, 30]
-    label_loss = F.binary_cross_entropy_with_logits(pred_logit, gt_valid.float())
-    # scalar
-    pred_valid = pred_logit.sigmoid() > 0.5
-    # [8, 30]
-    true_positive = torch.logical_and(pred_valid, gt_valid).sum().float()
-    # scalar
-    pred_positive = pred_valid.sum().float().clamp(min=1.0)
-    # scalar
-    gt_positive = gt_valid.sum().float().clamp(min=1.0)
-    # scalar
-    precision = true_positive / pred_positive
-    # scalar
-    recall = true_positive / gt_positive
-    # scalar
-    return {
-        "label_loss": label_loss,
-        "precision": precision,
-        "recall": recall,
-    }
 
 
 class MeanfuserModel(nn.Module):
@@ -694,10 +870,13 @@ class MeanfuserModel(nn.Module):
         self._query_embedding = nn.Embedding(
             config.num_bounding_boxes + 1, config.tf_d_model
         )
-        self._agent_query_embedding = nn.Embedding(
-            config.num_bounding_boxes, config.tf_d_model
-        )
         self._keyval_embedding = nn.Embedding(64 + 1, config.tf_d_model)
+        agent_gt_dim = 5 + HORIZON * 2 + HORIZON
+        self._agent_gt_encoder = nn.Sequential(
+            nn.Linear(agent_gt_dim, config.tf_d_model),
+            nn.ReLU(inplace=True),
+            nn.LayerNorm(config.tf_d_model),
+        )
 
         tf_decoder_layer = nn.TransformerDecoderLayer(
             d_model=config.tf_d_model,
@@ -707,20 +886,8 @@ class MeanfuserModel(nn.Module):
             batch_first=True,
         )
         self._tf_decoder = nn.TransformerDecoder(tf_decoder_layer, config.tf_num_layers)
-        agent_decoder_layer = nn.TransformerDecoderLayer(
-            d_model=config.tf_d_model,
-            nhead=config.tf_num_head,
-            dim_feedforward=config.tf_d_ffn,
-            dropout=config.tf_dropout,
-            batch_first=True,
-        )
-        self._agent_tf_decoder = nn.TransformerDecoder(agent_decoder_layer, config.agent_aux_layers)
-
         self._meanflow_head = MeanFlowHead(config)
         self._semantic_map_head = SemanticMapHead(config)
-        self._agent_trajectory_head = AgentTrajectoryHead(
-            config.tf_d_model, horizon=int(config.trajectory_sampling.time_horizon / config.trajectory_sampling.interval_length)
-        )
         self.use_beyonddrive = os.environ.get("USE_BEYONDDRIVE", None)
 
     def encoder(self, features, targets):
@@ -811,15 +978,6 @@ class MeanfuserModel(nn.Module):
         encoder_output["context_query"] = context_query.clone()
         # [8, 30, 128]
 
-        agent_mem = keyval.detach() if self._config.agent_detach_memory else keyval
-        # [8, 65, 128]
-        agent_query = self._agent_query_embedding.weight[None, ...].repeat(batch_size, 1, 1)
-        # [8, 30, 128]
-        agent_query = self._agent_tf_decoder(agent_query, agent_mem)
-        # [8, 30, 128]
-        encoder_output["agent_query"] = agent_query.clone()
-        # [8, 30, 128]
-
         return encoder_output
         # encoder_output["bev_feature_upscale"]  [8, 64, 64, 64]  给 BEV semantic loss 用
         # encoder_output["status_query"]         [8, 1, 128]
@@ -827,23 +985,36 @@ class MeanfuserModel(nn.Module):
         # encoder_output["trajectory_query"]     [8, 1, 128]
         # encoder_output["context_query"]        [8, 30, 128]  给 ARM refinement 用
 
+    def _build_gt_agent_output(self, targets: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        agent_states = targets["agent_states"].float()
+        agent_valid = targets["agent_labels"].bool()
+        agent_future_xy = targets["agent_trajectories"][..., :2].float()
+        agent_future_valid = targets["agent_trajectory_labels"].bool()
+        future_xy = agent_future_xy.masked_fill(~agent_future_valid[..., None], 0.0)
+        agent_features = torch.cat(
+            [
+                agent_states,
+                future_xy.flatten(start_dim=2),
+                agent_future_valid.float(),
+            ],
+            dim=-1,
+        )
+        agent_tokens = self._agent_gt_encoder(agent_features)
+        return {
+            "agent_tokens": agent_tokens,
+            "agent_valid": agent_valid,
+        }
+
     def get_meanfuser_loss(self, predictions, targets):
         results = {}
         encoder_output = predictions.pop("encoder_output")
-        # encoder_output keys: bev_feature_upscale [8, 64, 64, 64], bev_query [8, 1024, 128], context_query [8, 30, 128], agent_query [8, 30, 128]
+        # encoder_output keys: bev_feature_upscale [8, 64, 64, 64], bev_query [8, 1024, 128], context_query [8, 30, 128]
 
-        meanflow_agent_output = dict(predictions)
-        # predictions keys include trajectory [8, 8, 3], pred_trajectorys [8, 8, 8, 3], agent_trajectories_xy [8, 30, 8, 2]
-        meanflow_loss, score_loss, gt_loss = self._meanflow_head(
+        meanflow_agent_output = self._build_gt_agent_output(targets)
+        meanflow_loss, gt_loss = self._meanflow_head(
             encoder_output, targets["trajectory"], agent_output=meanflow_agent_output
         )
         # scalar, scalar, scalar
-        agent_trajectory_metrics = _agent_trajectory_metrics(targets, predictions, self._config)
-        agent_trajectory_loss = agent_trajectory_metrics["raw_loss"]
-        # scalar
-        agent_valid_metrics = _agent_valid_metrics(targets, predictions)
-        agent_valid_loss = agent_valid_metrics["label_loss"]
-        # scalar
         bev_semantic_loss, bev_semantic_map = self._semantic_map_head(
             encoder_output["bev_feature_upscale"], targets
         )
@@ -868,9 +1039,7 @@ class MeanfuserModel(nn.Module):
 
         loss = (
             self._config.meanflow_loss_weight * meanflow_loss
-            + self._config.score_loss_weight * score_loss
             + self._config.trajectory_gt_loss_weight * gt_loss
-            + self._config.agent_trajectory_weight * (agent_trajectory_loss + agent_valid_loss)
             + self._config.bev_semantic_loss_weight * bev_semantic_loss
         )
         # scalar
@@ -879,19 +1048,8 @@ class MeanfuserModel(nn.Module):
             {
                 "loss": loss,
                 "meanflow_loss": self._config.meanflow_loss_weight * meanflow_loss,
-                "score_loss": self._config.score_loss_weight * score_loss,
                 "trajectory_gt_loss": self._config.trajectory_gt_loss_weight * gt_loss,
                 "trajectory_raw_gt_loss": gt_loss,
-                "agent_trajectory_loss": self._config.agent_trajectory_weight * (agent_trajectory_loss + agent_valid_loss),
-                "agent_raw_trajectory_loss": agent_trajectory_loss,
-                "agent_valid_loss": self._config.agent_trajectory_weight * agent_valid_loss,
-                "agent_raw_valid_loss": agent_valid_loss,
-                "agent_valid_precision": agent_valid_metrics["precision"],
-                "agent_valid_recall": agent_valid_metrics["recall"],
-                "agent_ade": agent_trajectory_metrics["ade"],
-                "agent_fde": agent_trajectory_metrics["fde"],
-                "agent_selected_count": agent_trajectory_metrics["selected_agent_count"],
-                "agent_valid_point_count": agent_trajectory_metrics["valid_point_count"],
                 "bev_semantic_loss": self._config.bev_semantic_loss_weight
                 * bev_semantic_loss,
             }
@@ -911,16 +1069,11 @@ class MeanfuserModel(nn.Module):
         # encoder_output["trajectory_query"]     [8, 1, 128]
         # encoder_output["context_query"]        [8, 30, 128]  给 ARM refinement 用
 
-        agent_head_input = encoder_output["agent_query"]
-        # [8, 30, 128]
-        agent_output = self._agent_trajectory_head(agent_head_input)
-        # agent_output["agent_trajectories_xy"]  [8, 30, 8, 2]
-        results.update(agent_output)
-        # results["agent_valid"]  [8, 30]
+        agent_output = self._build_gt_agent_output(targets)
 
         # Multi-modal Sample
         trajectorys = self._meanflow_head.sample(
-            encoder_output, targets["trajectory"], agent_output=results
+            encoder_output, targets["trajectory"], agent_output=agent_output
         )
         # targets["trajectory"]  [8, 8, 3]
         results.update(trajectorys)
@@ -928,6 +1081,6 @@ class MeanfuserModel(nn.Module):
         # results["pred_trajectorys"]   [8, 8, 8, 3]
         # results["trajectory"]         [8, 8, 3]
         # results["diff_trajectory"]    [8, 8, 4]
-        # results["scores"]             [8, 8]
+        # results["ade_oracle_index"]   [8]
 
         return results

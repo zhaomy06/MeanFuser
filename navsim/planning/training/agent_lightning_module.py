@@ -88,11 +88,9 @@ class AgentLightningModule(pl.LightningModule):
             predictions = self.agent.forward(features, targets)
             pred_trajectorys = predictions["trajectory"]
             all_proposals = predictions["pred_trajectorys"]
-            scores = predictions.get("scores")
-            score_diagnostics = {}
-            if scores is not None:
-                score_diagnostics["score_argmax_index"] = scores.argmax(dim=1)
-                score_diagnostics["scores_array"] = scores
+            diagnostics = {}
+            if "ade_oracle_index" in predictions:
+                diagnostics["ade_oracle_index"] = predictions["ade_oracle_index"]
 
         tokens = targets['token']
         result = {}
@@ -102,7 +100,7 @@ class AgentLightningModule(pl.LightningModule):
         else:
             interval_length = 0.5
 
-        diagnostics = {key: value.cpu().numpy() for key, value in score_diagnostics.items()}
+        diagnostics = {key: value.cpu().numpy() for key, value in diagnostics.items()}
 
         for idx, (pred_trajectory, token, proposals, gt_trajectory) in enumerate(zip(
                 pred_trajectorys.cpu().numpy(),

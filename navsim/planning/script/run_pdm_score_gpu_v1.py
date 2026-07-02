@@ -179,16 +179,6 @@ def _score_pdms_oracle(
     score_row["pdms_oracle_index"] = best_idx
     for proposal_idx, proposal_score in enumerate(proposal_scores):
         score_row[f"pdms_proposal_score_{proposal_idx}"] = float(proposal_score)
-    if "score_argmax_index" in prediction:
-        score_idx = int(prediction["score_argmax_index"])
-        score_row["score_argmax_index"] = score_idx
-        score_row["pdms_score_argmax"] = float(proposal_scores[score_idx])
-        score_row["pdms_oracle_gap"] = float(proposal_scores[best_idx] - proposal_scores[score_idx])
-        score_row["score_argmax_pdms_rank"] = int(np.sum(proposal_scores > proposal_scores[score_idx]) + 1)
-    if "scores_array" in prediction:
-        model_scores = np.asarray(prediction["scores_array"])
-        for proposal_idx, model_score in enumerate(model_scores):
-            score_row[f"model_proposal_score_{proposal_idx}"] = float(model_score)
     return score_row
 
 
