@@ -18,7 +18,7 @@ python ${NAVSIM_DEVKIT_ROOT}/navsim/planning/script/run_pdm_score_gpu_v1.py \
     agent=meanfuser_agent \
     dataloader.params.batch_size=32 \
     agent.checkpoint_path=${checkpoint_path} \
-    agent.config.num_proposals=8 \
+    agent.config.num_proposals=1 \
     agent.config.noise_type=multi_gaussian \
     trainer.params.precision=32 \
     output_dir=${output_dir} \

@@ -144,7 +144,7 @@ def _build_eval_command(
         f"dataloader.params.num_workers={num_workers}",
         f"dataloader.params.prefetch_factor={prefetch_factor}",
         f"agent.checkpoint_path={escaped_ckpt}",
-        "agent.config.num_proposals=8",
+        "agent.config.num_proposals=1",
         "agent.config.noise_type=multi_gaussian",
         f"trainer.params.precision={precision}",
         f"trainer.params.strategy={strategy}",

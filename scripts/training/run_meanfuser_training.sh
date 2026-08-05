@@ -40,7 +40,8 @@ python "${NAVSIM_DEVKIT_ROOT}/navsim/planning/script/run_training.py" \
     +agent.config.scheduler_type=warmup_cos \
     +agent.config.weight_decay=0.1 \
     +agent.config.backbone_wd=0.1 \
-    agent.config.num_proposals=8 \
+    agent.config.num_proposals=1 \
+    +agent.config.pure_noise_ratio=0.6 \
     +agent.config.num_sample_steps=1 \
     +agent.config.tf_d_model=128 \
     agent.config.trajectory_sampling.time_horizon=4 \

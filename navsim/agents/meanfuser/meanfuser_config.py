@@ -24,15 +24,19 @@ from nuplan.planning.simulation.trajectory.trajectory_sampling import Trajectory
 
 @dataclass
 class MeanfuserConfig:
-    scheduler_type: str = 'warmup_cos'  # 'constant', 'warmup_cos', 'cycle'
-    
-    noise_type: str = 'multi_gaussian'  # 'gaussian', 'norm_trajs', 'multi_gaussian'
+    scheduler_type: str = "warmup_cos"  # 'constant', 'warmup_cos', 'cycle'
+
+    noise_type: str = "multi_gaussian"  # 'gaussian', 'norm_trajs', 'multi_gaussian'
     noise_std: float = 1
-    
+
     use_fm_cfg: bool = False  # Use Classifier-free Guidance for the mean flow model
     num_sample_steps: int = 1  # Number of sample steps for the mean flow model
-    num_proposals: int = 8  # Number of proposals for the mean flow model
-    navtrain_mean_std_path: str = '/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl'
+    num_proposals: int = 1  # Number of proposals for the mean flow model
+    # 训练时从矩匹配单高斯（而非离 GT 最近的锚点高斯）取噪声的样本比例，推理恒为单高斯
+    pure_noise_ratio: float = 0.6
+    navtrain_mean_std_path: str = (
+        "/data/zhaomy/code/navsim_workspace/MeanFuser/tools/gaussian_mixed_noise/navtrain_8_mean_std.pkl"
+    )
 
     decoder_layers: int = 1  # Number of layers in the meanflow decoder
     decoder_nhead: int = 8  # Number of heads in the meanflow decoder
@@ -40,23 +44,31 @@ class MeanfuserConfig:
     seq_len: int = 1  # Number of past steps to consider
     num_ego_status: int = 1  # Number of past ego status to consider
 
-    trajectory_sampling: TrajectorySampling = TrajectorySampling(time_horizon=4, interval_length=0.5)
-    
+    trajectory_sampling: TrajectorySampling = TrajectorySampling(
+        time_horizon=4, interval_length=0.5
+    )
+
     ckpt_path: str = None
     output_dir: str = None
 
     # image encoder architecture
     image_architecture: str = "resnet34"
-    resnet18_ckpt_path: str = "/data/zhaomy/code/navsim_workspace/MeanFuser/exp/resnet18_model.bin"
-    resnet34_ckpt_path: str = "/data/zhaomy/code/navsim_workspace/MeanFuser/exp/resnet34_model.bin"
-    resnet50_ckpt_path: str = "/data/zhaomy/code/navsim_workspace/MeanFuser/exp/resnet50_model.bin"
+    resnet18_ckpt_path: str = (
+        "/data/zhaomy/code/navsim_workspace/MeanFuser/exp/resnet18_model.bin"
+    )
+    resnet34_ckpt_path: str = (
+        "/data/zhaomy/code/navsim_workspace/MeanFuser/exp/resnet34_model.bin"
+    )
+    resnet50_ckpt_path: str = (
+        "/data/zhaomy/code/navsim_workspace/MeanFuser/exp/resnet50_model.bin"
+    )
 
     # lidar encoder architecture
     lidar_architecture: str = "resnet34"
     latent: bool = True
     lidar_seq_len: int = 1
     latent_rad_thresh: float = 4 * np.pi / 9
-    
+
     lr_mult_backbone: float = 1.0
     # Paper 5.2: AdamW with weight decay 0.1
     backbone_wd: float = 0.1
@@ -73,7 +85,7 @@ class MeanfuserConfig:
 
     lidar_split_height: float = 0.2
     use_ground_plane: bool = False
-    
+
     camera_width: int = 1024
     camera_height: int = 256
     lidar_resolution_width: int = 256
@@ -119,14 +131,17 @@ class MeanfuserConfig:
     # loss weights
     bev_semantic_loss_weight: float = 1.0
     meanflow_loss_weight: float = 7.0
-    arm_loss_weight: float = 2.0
+    t1_loss_weight: float = 2.0
     negative_loss_weight: float = 1.5
 
     # BEV mapping
     bev_semantic_classes = {
         1: ("polygon", [SemanticMapLayer.LANE, SemanticMapLayer.INTERSECTION]),  # road
         2: ("polygon", [SemanticMapLayer.WALKWAYS]),  # walkways
-        3: ("linestring", [SemanticMapLayer.LANE, SemanticMapLayer.LANE_CONNECTOR]),  # centerline
+        3: (
+            "linestring",
+            [SemanticMapLayer.LANE, SemanticMapLayer.LANE_CONNECTOR],
+        ),  # centerline
         4: (
             "box",
             [
@@ -155,5 +170,10 @@ class MeanfuserConfig:
 
     @property
     def bev_radius(self) -> float:
-        values = [self.lidar_min_x, self.lidar_max_x, self.lidar_min_y, self.lidar_max_y]
+        values = [
+            self.lidar_min_x,
+            self.lidar_max_x,
+            self.lidar_min_y,
+            self.lidar_max_y,
+        ]
         return max([abs(value) for value in values])
