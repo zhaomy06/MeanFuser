@@ -21,7 +21,7 @@ import uuid
 from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Tuple, Union
+from typing import Any, Dict, List, Tuple, Union
 
 import hydra
 import numpy as np
@@ -117,82 +117,13 @@ def run_pdm_score(args: List[Dict[str, Union[List[str], DictConfig]]]) -> List[p
     return pdm_results
 
 
-@hydra.main(config_path=CONFIG_PATH, config_name=CONFIG_NAME, version_base=None)
-def main(cfg: DictConfig) -> None:
-    """
-    Main entrypoint for running PDMS evaluation.
-    :param cfg: omegaconf dictionary
-    """
-    build_logger(cfg)
-
-    # gpu inference
-    agent: AbstractAgent = instantiate(cfg.agent)
-    agent.initialize()
-
-    # Extract scenes based on scene-loader to know which tokens to distribute across workers
-    scene_filter = instantiate(cfg.train_test_split.scene_filter)
-
-    scene_loader = SceneLoader(
-        sensor_blobs_path=None,
-        data_path=Path(cfg.navsim_log_path),
-        scene_filter=instantiate(cfg.train_test_split.scene_filter),
-        sensor_config=SensorConfig.build_no_sensors(),
-    )
-    metric_cache_loader = MetricCacheLoader(Path(cfg.metric_cache_path))
-
-    dataset = CacheOnlyDataset(
-            cache_path=cfg.cache_path,
-            feature_builders=agent.get_feature_builders(),
-            target_builders=agent.get_target_builders(),
-            log_names=scene_filter.log_names,
-            is_training=False,
-        )
-    dataloader = DataLoader(dataset, **cfg.dataloader.params, shuffle=False)
-    
-    tokens_to_evaluate = list(set(scene_loader.tokens) & set(metric_cache_loader.tokens))
-    num_missing_metric_cache_tokens = len(set(scene_loader.tokens) - set(metric_cache_loader.tokens))
-    num_unused_metric_cache_tokens = len(set(metric_cache_loader.tokens) - set(scene_loader.tokens))
-    if num_missing_metric_cache_tokens > 0:
-        logger.warning(f"Missing metric cache for {num_missing_metric_cache_tokens} tokens. Skipping these tokens.")
-    if num_unused_metric_cache_tokens > 0:
-        logger.warning(f"Unused metric cache for {num_unused_metric_cache_tokens} tokens. Skipping these tokens.")
-    logger.info(f"Starting pdm scoring of {len(tokens_to_evaluate)} scenarios...")
-
-    trainer = pl.Trainer(**cfg.trainer.params, callbacks=agent.get_training_callbacks(), logger=False)
-    predictions = trainer.predict(
-        AgentLightningModule(
-            agent=agent,
-        ),
-        dataloader,
-        return_predictions=True
-    )
-
-    dist.barrier()
-    all_predictions = [None for _ in range(dist.get_world_size())]
-
-    if dist.is_initialized():
-        dist.all_gather_object(all_predictions, predictions)
-    else:
-        all_predictions.append(predictions)
-
-    if dist.get_rank() != 0:
-        return None
-
-    merged_predictions = {}
-    for proc_prediction in all_predictions:
-        for d in proc_prediction:
-            merged_predictions.update(d)
-
-    dump_path = os.path.join(os.path.dirname(cfg.output_dir), cfg.agent.checkpoint_path.split('/')[-1].split('.ckpt')[-2] + '.pkl')
-    pickle.dump(merged_predictions, open(dump_path, 'wb'))
-    print(f'Subscore/Trajectories saved to {dump_path}')
-
+def _write_pdm_score_csv(cfg: DictConfig, scene_loader: SceneLoader, merged_predictions: Dict[str, Any]) -> None:
     data_points = [
         {
             "cfg": cfg,
             "log_file": log_file,
             "tokens": tokens_list,
-            "model_trajectory": merged_predictions
+            "model_trajectory": merged_predictions,
         }
         for log_file, tokens_list in scene_loader.get_tokens_list_per_log().items()
     ]
@@ -209,8 +140,10 @@ def main(cfg: DictConfig) -> None:
     pdm_score_df.loc[len(pdm_score_df)] = average_row
 
     save_path = Path(cfg.output_dir)
+    save_path.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y.%m.%d.%H.%M.%S")
-    pdm_score_df.to_csv(save_path / f"{timestamp}.csv")
+    csv_path = save_path / f"{timestamp}.csv"
+    pdm_score_df.to_csv(csv_path)
 
     logger.info(
         f"""
@@ -218,9 +151,101 @@ def main(cfg: DictConfig) -> None:
             Number of successful scenarios: {num_sucessful_scenarios}.
             Number of failed scenarios: {num_failed_scenarios}.
             Final pdm score of valid results: {pdm_score_df["score"].mean()}.
-            Results are stored in: {save_path / f"{timestamp}.csv"}.
+            Results are stored in: {csv_path}.
         """
     )
+
+
+@hydra.main(config_path=CONFIG_PATH, config_name=CONFIG_NAME, version_base=None)
+def main(cfg: DictConfig) -> None:
+    """
+    Main entrypoint for running PDMS evaluation.
+    :param cfg: omegaconf dictionary
+    """
+    build_logger(cfg)
+
+    pipeline_mode = str(cfg.get("pipeline_mode", "full"))
+    if pipeline_mode not in {"full", "predict_only", "score_only"}:
+        raise ValueError(f"Unsupported pipeline_mode: {pipeline_mode}")
+
+    # Extract scenes based on scene-loader to know which tokens to distribute across workers
+    scene_filter = instantiate(cfg.train_test_split.scene_filter)
+
+    scene_loader = SceneLoader(
+        sensor_blobs_path=None,
+        data_path=Path(cfg.navsim_log_path),
+        scene_filter=instantiate(cfg.train_test_split.scene_filter),
+        sensor_config=SensorConfig.build_no_sensors(),
+    )
+    metric_cache_loader = MetricCacheLoader(Path(cfg.metric_cache_path))
+
+    tokens_to_evaluate = list(set(scene_loader.tokens) & set(metric_cache_loader.tokens))
+    num_missing_metric_cache_tokens = len(set(scene_loader.tokens) - set(metric_cache_loader.tokens))
+    num_unused_metric_cache_tokens = len(set(metric_cache_loader.tokens) - set(scene_loader.tokens))
+    if num_missing_metric_cache_tokens > 0:
+        logger.warning(f"Missing metric cache for {num_missing_metric_cache_tokens} tokens. Skipping these tokens.")
+    if num_unused_metric_cache_tokens > 0:
+        logger.warning(f"Unused metric cache for {num_unused_metric_cache_tokens} tokens. Skipping these tokens.")
+    logger.info(f"Starting pdm scoring of {len(tokens_to_evaluate)} scenarios...")
+
+    if pipeline_mode == "score_only":
+        prediction_pkl_path = cfg.get("prediction_pkl_path", None)
+        if prediction_pkl_path is None:
+            raise ValueError("pipeline_mode=score_only requires +prediction_pkl_path")
+        with Path(prediction_pkl_path).open("rb") as f:
+            merged_predictions = pickle.load(f)
+        _write_pdm_score_csv(cfg, scene_loader, merged_predictions)
+        return None
+
+    # gpu inference
+    agent: AbstractAgent = instantiate(cfg.agent)
+    agent.initialize()
+
+    dataset = CacheOnlyDataset(
+            cache_path=cfg.cache_path,
+            feature_builders=agent.get_feature_builders(),
+            target_builders=agent.get_target_builders(),
+            log_names=scene_filter.log_names,
+            is_training=False,
+        )
+    dataloader = DataLoader(dataset, **cfg.dataloader.params, shuffle=False)
+
+    trainer = pl.Trainer(**cfg.trainer.params, callbacks=agent.get_training_callbacks(), logger=False)
+    predictions = trainer.predict(
+        AgentLightningModule(
+            agent=agent,
+        ),
+        dataloader,
+        return_predictions=True
+    )
+
+    if dist.is_available() and dist.is_initialized():
+        dist.barrier()
+        all_predictions = [None for _ in range(dist.get_world_size())]
+        dist.all_gather_object(all_predictions, predictions)
+        if dist.get_rank() != 0:
+            return None
+    else:
+        all_predictions = [predictions]
+
+    merged_predictions: Dict[str, Any] = {}
+    for proc_prediction in all_predictions:
+        for d in proc_prediction:
+            merged_predictions.update(d)
+
+    prediction_pkl_path = cfg.get("prediction_pkl_path", None)
+    if prediction_pkl_path is None:
+        dump_path = Path(os.path.dirname(cfg.output_dir)) / f"{cfg.agent.checkpoint_path.split('/')[-1].split('.ckpt')[-2]}.pkl"
+    else:
+        dump_path = Path(prediction_pkl_path)
+    dump_path.parent.mkdir(parents=True, exist_ok=True)
+    pickle.dump(merged_predictions, open(dump_path, 'wb'))
+    print(f'Subscore/Trajectories saved to {dump_path}')
+
+    if pipeline_mode == "predict_only":
+        return None
+
+    _write_pdm_score_csv(cfg, scene_loader, merged_predictions)
 
 
 if __name__ == "__main__":
