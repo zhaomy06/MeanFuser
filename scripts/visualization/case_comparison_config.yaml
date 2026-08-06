@@ -1,0 +1,44 @@
+# Default config for scripts/visualization/render_case_comparison.py.
+# The baseline experiment is runnable as-is. Add G1/B1 experiments after their
+# checkpoint paths and per-token PDMS CSVs are available.
+
+navsim_workspace: /data/zhaomy/code/navsim_workspace
+navsim_cache_root: /data/zhaomy/code/navsim_workspace/cache
+openscene_data_root: /data/xinyao/navsim_workspace/dataset
+nuplan_maps_root: /data/xinyao/navsim_workspace/dataset/maps
+
+selected_cases: exp/case_visualization/baseline_bad_cases/selected_bad_cases_quick_30.csv
+output_dir: exp/case_visualization/comparisons/quick_30
+
+hydra_config_path: navsim/planning/script/config/pdm_scoring
+hydra_config_name: default_run_pdm_score
+train_test_split: navtest
+agent_name: meanfuser_agent
+cache_path: /data/zhaomy/code/navsim_workspace/cache/traintest_v1_cache
+baseline_experiment: baseline
+
+render:
+  max_cases: null
+  dpi: 220
+  draw_overlay: false
+  show_metric_title: true
+
+experiments:
+  baseline:
+    enabled: true
+    checkpoint_path: exp/meanfuser_training/meanfuser_training_alignment/2026.05.10.15.46.01/epoch=65-val_loss=0.7604.ckpt
+    pdms_csv: exp/meanfuser_pdms_my_train/2026.05.10.15.46.01_all_ckpt_pdms/epoch=65-val_loss=0.7604/2026.05.12.01.34.40.csv
+    color: "#777777"
+
+  # Enable these after G1/B1 PDMS evaluation finishes.
+  g1_channel_gate:
+    enabled: false
+    checkpoint_path: /path/to/g1.ckpt
+    pdms_csv: /path/to/g1_pdms.csv
+    color: "#0AD0BF"
+
+  b1_stronger_agent:
+    enabled: false
+    checkpoint_path: /path/to/b1.ckpt
+    pdms_csv: /path/to/b1_pdms.csv
+    color: "#3B82F6"

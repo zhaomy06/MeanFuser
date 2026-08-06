@@ -1,0 +1,49 @@
+navsim_workspace: /data/zhaomy/code/navsim_workspace
+navsim_cache_root: /data/zhaomy/code/navsim_workspace/cache
+openscene_data_root: /data/xinyao/navsim_workspace/dataset
+nuplan_maps_root: /data/xinyao/navsim_workspace/dataset/maps
+
+selected_cases: exp/case_visualization/selected_cases_baseline_vs_independent_typical_bad_cases.csv
+output_dir: exp/case_visualization/comparisons/baseline_vs_independent_typical_bad_cases
+
+hydra_config_path: navsim/planning/script/config/pdm_scoring
+hydra_config_name: default_run_pdm_score
+train_test_split: navtest
+agent_name: meanfuser_agent
+cache_path: /data/zhaomy/code/navsim_workspace/cache/traintest_v1_agent_future_cache
+baseline_experiment: baseline
+hydra_overrides:
+  - navsim_log_path=/data/xinyao/navsim_workspace/dataset/navsim_logs/test
+  - sensor_blobs_path=/data/xinyao/navsim_workspace/dataset/sensor_blobs/test
+
+render:
+  dpi: 220
+
+video:
+  metric_cache_path: /data/zhaomy/code/navsim_workspace/cache/navtest_v1_metric_cache
+
+experiments:
+  baseline:
+    enabled: true
+    checkpoint_path: exp/meanfuser_training/meanfuser_training_alignment/2026.05.10.15.46.01/epoch=65-val_loss=0.7604.ckpt
+    pdms_csv: exp/meanfuser_pdms_my_train/2026.05.10.15.46.01_all_ckpt_pdms/epoch=65-val_loss=0.7604/2026.05.12.01.34.40.csv
+    color: "#777777"
+
+  qcnext_rowcol_best_pdms:
+    enabled: true
+    checkpoint_path: exp/meanfuser_training/meanfuser_qcnext_style_with_rowcol/epoch=93-val_loss=7.8509.ckpt
+    pdms_csv: exp/meanfuser_pdms_my_train/meanfuser_qcnext_style_with_rowcol_all_ckpt_pdms/epoch=93-val_loss=7.8509/2026.06.29.04.26.40.csv
+    color: "#2563EB"
+    agent_config_overrides:
+      - agent.config.num_proposals=8
+      - agent.config.noise_type=multi_gaussian
+      - +agent.config.use_row_wise_interaction=True
+      - +agent.config.use_col_wise_interaction=True
+      - +agent.config.qcnext_interaction_layers=2
+      - +agent.config.agent_supervision_mode=near_interaction
+      - +agent.config.agent_trajectory_weight=0.2
+      - +agent.config.agent_supervision_radius=30.0
+      - +agent.config.agent_interaction_distance=8.0
+      - +agent.config.agent_min_valid_steps=3
+      - +agent.config.agent_aux_layers=3
+      - +agent.config.agent_detach_memory=True

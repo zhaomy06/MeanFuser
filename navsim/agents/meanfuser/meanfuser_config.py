@@ -116,9 +116,15 @@ class MeanfuserConfig:
     # detection
     num_bounding_boxes: int = 30
 
+    # Mode Selection Head
+    use_mode_selection: bool = False  # Enable mode selection head
+    anchor_warmup_epochs: int = 5     # Phase A: use GT oracle anchor
+    anchor_switch_epochs: int = 10    # Phase B->C: fully switch to predicted anchor
+    
     # loss weights
     bev_semantic_loss_weight: float = 1.0
     meanflow_loss_weight: float = 7.0
+    mode_selection_weight: float = 1.0  # Mode selection CE loss weight
     arm_loss_weight: float = 2.0
     negative_loss_weight: float = 1.5
 

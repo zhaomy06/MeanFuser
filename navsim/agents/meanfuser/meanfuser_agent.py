@@ -87,9 +87,10 @@ class MeanfuserAgent(AbstractAgent):
             features: Dict[str, torch.Tensor],
             targets: Dict[str, torch.Tensor],
             predictions: Dict[str, torch.Tensor],
-            tokens=None
+            tokens=None,
+            current_epoch=0,
     ):
-        loss_dict = self.meanfuser_model.get_meanfuser_loss(predictions, targets)
+        loss_dict = self.meanfuser_model.get_meanfuser_loss(predictions, targets, current_epoch=current_epoch)
         return loss_dict
 
     def get_optimizers(self) -> Union[Optimizer, Dict[str, Union[Optimizer, LRScheduler]]]:

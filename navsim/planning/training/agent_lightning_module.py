@@ -41,7 +41,7 @@ class AgentLightningModule(pl.LightningModule):
         # prediction["pred_trajectorys"]  [8, 8, 8, 3]
         # prediction["trajectory"]        [8, 8, 3]
         # prediction["diff_trajectory"]   [8, 8, 4]
-        loss_dict = self.agent.compute_loss(features, targets, prediction)
+        loss_dict = self.agent.compute_loss(features, targets, prediction, current_epoch=self.current_epoch)
         
         return loss_dict
 
@@ -86,8 +86,10 @@ class AgentLightningModule(pl.LightningModule):
         self.agent.eval()
         with torch.no_grad():
             predictions = self.agent.forward(features, targets)
-            pred_trajectorys = predictions["trajectory"]
-            all_proposals = predictions["pred_trajectorys"]
+            # "trajectory": [B, H, 3] — final single-modal trajectory
+            # "pred_trajectorys": [B, 1, H, 3] or [B, K, H, 3] — all proposals
+            pred_trajectorys = predictions["trajectory"]       # [B, H, 3]
+            all_proposals = predictions["pred_trajectorys"]    # [B, 1, H, 3] or [B, K, H, 3]
 
         tokens = targets['token']
         result = {}

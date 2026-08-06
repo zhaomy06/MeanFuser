@@ -99,6 +99,7 @@ class AbstractAgent(torch.nn.Module, ABC):
         features: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
         predictions: Dict[str, torch.Tensor],
+        **kwargs,
     ) -> torch.Tensor:
         """
         Computes the loss used for backpropagation based on the features, targets and model predictions.

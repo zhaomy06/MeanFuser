@@ -15,7 +15,106 @@ from navsim.agents.meanfuser.utils import cumsum_traj, diff_traj
 from navsim.agents.meanfuser.utils import HORIZON, ACTION_DIM_DELTA, ACTION_DIM_ORI
 from navsim.agents.meanfuser.modules import SimpleDiffusionTransformer, SemanticMapHead
 from navsim.agents.meanfuser.meanfuser_backbone import ResNetBackbone
-from navsim.agents.meanfuser.arm_model import ARMModel
+
+
+class ModeSelectionHead(nn.Module):
+    """
+    Predicts which Gaussian anchor to use for MeanFlow noise sampling.
+    Uses attention pooling on BEV and context features + trajectory/status queries.
+    
+    Training label: GT trajectory nearest-neighbor to cluster_trajs (in trajectory space [H,3]).
+    Noise sampling: operates in delta-normalized space [H,4] via gaussian_mean/gaussian_std.
+    """
+    def __init__(self, config: MeanfuserConfig, num_anchors: int):
+        super().__init__()
+        d = config.tf_d_model  # 128
+        
+        self.bev_query_norm = nn.LayerNorm(d)
+        self.ctx_query_norm = nn.LayerNorm(d)
+        
+        # Classifier MLP: context token conditioned on BEV + ego status
+        input_dim = d * 2
+        self.classifier = nn.Sequential(
+            nn.Linear(input_dim, 256),
+            nn.ReLU(inplace=True),
+            nn.LayerNorm(256),
+            nn.Linear(256, 128),
+            nn.ReLU(inplace=True),
+            nn.LayerNorm(128),
+            nn.Linear(128, num_anchors),
+        )
+        
+        # Learnable anchor prior bias
+        self.anchor_bias = nn.Parameter(torch.zeros(num_anchors))
+        
+        self._init_weights()
+    
+    def _init_weights(self):
+        for m in self.classifier.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.normal_(m.weight, std=0.02)
+                nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.LayerNorm):
+                nn.init.ones_(m.weight)
+                nn.init.zeros_(m.bias)
+    
+    def forward(self, encoder_output: dict) -> torch.Tensor:
+        """
+        Args:
+            encoder_output: dict with keys:
+                'bev_query':        [B, 1024, 128]
+                'context_query':    [B, 30, 128]
+                'trajectory_query': [B, 1, 128]
+                'status_query':     [B, 1, 128]
+        Returns:
+            logits: [B, K]
+        """
+        B = encoder_output['bev_query'].shape[0]
+        
+        # Trajectory query first attends BEV, then the BEV-conditioned query attends context.
+        bev_q = self.bev_query_norm(encoder_output['trajectory_query'])
+        bev_feat = F.scaled_dot_product_attention(
+            bev_q,
+            encoder_output['bev_query'],
+            encoder_output['bev_query'],
+        ).squeeze(1)  # [B, 128]
+        
+        ctx_q = self.ctx_query_norm(bev_feat.unsqueeze(1))
+        ctx_feat = F.scaled_dot_product_attention(
+            ctx_q,
+            encoder_output['context_query'],
+            encoder_output['context_query'],
+        ).squeeze(1)  # [B, 128]
+        
+        # Concatenate context feature and ego status for mode classification.
+        scene_feat = torch.cat([
+            ctx_feat,                                       # [B, 128]
+            encoder_output['status_query'].squeeze(1),      # [B, 128]
+        ], dim=-1)  # [B, 256]
+        
+        logits = self.classifier(scene_feat) + self.anchor_bias  # [B, K]
+        return logits
+
+
+def compute_anchor_labels(trajectories, cluster_trajs):
+    """
+    Compute GT anchor labels by nearest-neighbor in trajectory space [H, 3].
+    This matches the original MeanFlowHead.forward logic exactly:
+        min_index = ||traj[:,None] - cluster_centers||.mean(dim=-1).argmin(dim=-1)
+    
+    Args:
+        trajectories:  [B, HORIZON, 3]  GT trajectories (absolute x, y, heading)
+        cluster_trajs: [K, HORIZON, 3]  anchor center trajectories (absolute space)
+    Returns:
+        hard_label: [B]  argmin index
+    """
+    # trajectories: [B, H, 3], cluster_trajs: [K, H, 3]
+    # dist: [B, K]
+    dist = torch.norm(
+        trajectories[:, None, :, :] - cluster_trajs[None, :, :, :],  # [B, K, H, 3]
+        dim=-1
+    ).mean(dim=-1)  # [B, K]
+    return dist.argmin(dim=-1)  # [B]
 
 
 class MeanFlowHead(nn.Module):
@@ -103,9 +202,15 @@ class MeanFlowHead(nn.Module):
         
         return r, t 
     
-    def forward(self, outputs, trajectories):
+    def forward(self, outputs, trajectories, selected_anchor_index=None):
         """
         Compute MeanFlow loss for trajectory data (shape: [batch, num_points, features])
+        
+        Args:
+            outputs: encoder_output dict
+            trajectories: GT trajectories [B, HORIZON, 3] (absolute x, y, heading)
+            selected_anchor_index: [B] anchor indices for noise sampling.
+                If None, falls back to GT nearest-neighbor (original behavior).
         """
         batch_size = trajectories.shape[0]
         trajectories = trajectories.float()#真值轨迹[8, 8, 3]
@@ -117,21 +222,20 @@ class MeanFlowHead(nn.Module):
         if self.config.noise_type == 'gaussian':
             e = torch.randn_like(x_t) * self.config.noise_std
         elif self.config.noise_type == 'multi_gaussian':
-            cluster_centers = self.cluster_trajs.unsqueeze(0).to(device)  
-            #典型轨迹  [1,num_proposals,8,3]
-            min_index = torch.norm(trajectories[:,None,] - cluster_centers, dim=-1).mean(dim=-1).argmin(dim=-1)
-            #举例：
-            # min_index = [2, 0, 7, 1, 1, 4, 3, 2]
-            # 第 0 个样本最像 cluster 2
-            # 第 1 个样本最像 cluster 0
-            # 第 2 个样本最像 cluster 7
-            mean = self.gaussian_mean.unsqueeze(0).unsqueeze(2).to(device)  # [1, num_proposals, 1, 4]
-            # [8, 4] -> [1, 8, 1, 4]
-            std = self.gaussian_std.unsqueeze(0).unsqueeze(2).to(device)
+            # Use provided anchor index or fall back to GT nearest-neighbor
+            if selected_anchor_index is not None:
+                anchor_index = selected_anchor_index.to(device)
+            else:
+                cluster_centers = self.cluster_trajs.unsqueeze(0).to(device)
+                anchor_index = torch.norm(trajectories[:,None,] - cluster_centers, dim=-1).mean(dim=-1).argmin(dim=-1)
+            
+            # Sample noise in delta-normalized space [H, 4] using the selected anchor's gaussian_mean/std
+            mean = self.gaussian_mean.unsqueeze(0).unsqueeze(2).to(device)  # [1, K, 1, 4]
+            std = self.gaussian_std.unsqueeze(0).unsqueeze(2).to(device)   # [1, K, 1, 4]
             size = (batch_size, mean.shape[1], HORIZON, ACTION_DIM_DELTA)
-            e = torch.randn(size, device=device) * std + mean  # [8, 8, 8, 4]
-            e = e.gather(1, min_index[:,None,None,None].expand(-1, 1,HORIZON, ACTION_DIM_DELTA)).squeeze(1).to(dtype)
-            # e  gather 后： [8, 1, 8, 4]   然后 -> [8, 8, 4]
+            e = torch.randn(size, device=device) * std + mean  # [B, K, H, 4]
+            e = e.gather(1, anchor_index[:,None,None,None].expand(-1, 1, HORIZON, ACTION_DIM_DELTA)).squeeze(1).to(dtype)
+            # e after gather: [B, 1, H, 4] -> [B, H, 4]
         else:
             raise ValueError(f"Unknown noise type: {self.config.noise_type}")
         
@@ -179,67 +283,100 @@ class MeanFlowHead(nn.Module):
         return meanflow_loss
     
     @torch.no_grad()
-    def sample(self, encoder_output, gt_trajectorys=None):
+    def sample(self, encoder_output, gt_trajectorys=None, selected_anchor_index=None):
+        """
+        Sample trajectories via MeanFlow.
+        
+        Args:
+            encoder_output: encoder output dict
+            gt_trajectorys: unused (kept for API compatibility)
+            selected_anchor_index: [B] anchor indices for noise sampling.
+                If None, falls back to original multi-proposal sampling (all anchors).
+        Returns:
+            result dict with pred_diff_traj and pred_trajectorys
+        """
         result = {}
 
-        bev_query = encoder_output['bev_query']# [8, 1024, 128]
-        context_query = encoder_output.get('context_query', None) # [8, 30, 128]
+        bev_query = encoder_output['bev_query']# [B, 1024, 128]
+        context_query = encoder_output.get('context_query', None) # [B, 30, 128]
         device = bev_query.device
         dtype = bev_query.dtype
 
-        BS = bev_query.shape[0]#8
-        NUM_PROPOSALS = self.config.num_proposals#8
+        BS = bev_query.shape[0]
 
-        bev_query = bev_query.repeat_interleave(NUM_PROPOSALS, dim=0)
-        if context_query is not None:
-            context_query = context_query.repeat_interleave(NUM_PROPOSALS, dim=0)
-        # bev_query     [8, 1024, 128] -> [64, 1024, 128]
-        # context_query [8, 30, 128]   -> [64, 30, 128]
-        size=(BS * NUM_PROPOSALS, HORIZON, ACTION_DIM_DELTA)# [64, 8, 4]
-        # 4 : [x_diff_norm, y_diff_norm, sin(heading), cos(heading)]
-        if self.config.noise_type == 'gaussian':
-            e = torch.randn(size, device=device) * self.config.noise_std
-        elif self.config.noise_type == 'multi_gaussian':
-            assert self.config.num_proposals % self.gaussian_mean.shape[0] == 0, "gaussian_mean must be divisible by num_proposals"
-            repeat_num = self.config.num_proposals // self.gaussian_mean.shape[0]
-            mean = self.gaussian_mean.unsqueeze(0).unsqueeze(2).to(device).repeat_interleave(repeat_num, dim=1)
-            std = self.gaussian_std.unsqueeze(0).unsqueeze(2).to(device).repeat_interleave(repeat_num, dim=1)
-            # mean [1, 8, 1, 4]
-            # std  [1, 8, 1, 4]
-            e = torch.randn((BS, NUM_PROPOSALS, HORIZON, ACTION_DIM_DELTA), device=device) * std + mean
-            # e [8, 8, 8, 4]
-            e = e.view(size).to(dtype)
-            # e [64, 8, 4]
-        if self.config.num_sample_steps == 1:  
-            r = torch.zeros(BS*NUM_PROPOSALS, device=device)#64
-            t = torch.ones(BS*NUM_PROPOSALS, device=device)#64
-            u = self.model(e, r, t, bev_query, context_query, training=False)
-            x0 = e - u
-            # [64, 8, 4]
-        
-        elif self.config.num_sample_steps > 1:
-            z = e
-        
-            time_steps = torch.linspace(1, 0, self.config.num_sample_steps + 1, device=device)
-            
-            for i in range(self.config.num_sample_steps):
-                t_cur = time_steps[i]
-                t_next = time_steps[i + 1]
-                
-                t = torch.full((BS * NUM_PROPOSALS,), t_cur, device=device)
-                r = torch.full((BS * NUM_PROPOSALS,), t_next, device=device)
-                
-                u = self.model(z, r, t, bev_query, context_query, training=False)
-                # Update z: z_r = z_t - (t-r)*u(z_t, r, t)
-                z = z - (t_cur - t_next) * u
-            x0 = z
+        if selected_anchor_index is not None:
+            # ── Single-anchor mode: one noise per sample ──
+            # Sample noise in delta-normalized space [H, 4] using selected anchor's gaussian_mean/std
+            mean = self.gaussian_mean.to(device)  # [K, 4]
+            std = self.gaussian_std.to(device)    # [K, 4]
+            idx = selected_anchor_index.to(device)  # [B]
+            e_mean = mean[idx].unsqueeze(1)  # [B, 1, 4]
+            e_std = std[idx].unsqueeze(1)    # [B, 1, 4]
+            e = torch.randn((BS, HORIZON, ACTION_DIM_DELTA), device=device) * e_std + e_mean
+            e = e.to(dtype)  # [B, H, 4]
+
+            if self.config.num_sample_steps == 1:
+                r = torch.zeros(BS, device=device)
+                t = torch.ones(BS, device=device)
+                u = self.model(e, r, t, bev_query, context_query, training=False)
+                x0 = e - u  # [B, H, 4]
+            elif self.config.num_sample_steps > 1:
+                z = e
+                time_steps = torch.linspace(1, 0, self.config.num_sample_steps + 1, device=device)
+                for i in range(self.config.num_sample_steps):
+                    t_cur = time_steps[i]
+                    t_next = time_steps[i + 1]
+                    t = torch.full((BS,), t_cur, device=device)
+                    r = torch.full((BS,), t_next, device=device)
+                    u = self.model(z, r, t, bev_query, context_query, training=False)
+                    z = z - (t_cur - t_next) * u
+                x0 = z
+            else:
+                raise ValueError(f"Unsupported number of sample steps: {self.config.num_sample_steps}")
+
+            traj = cumsum_traj(x0)  # [B, H, 3]
+            result['pred_diff_traj'] = x0.view(BS, 1, HORIZON, -1)  # [B, 1, H, 4]
+            result['pred_trajectorys'] = traj.view(BS, 1, HORIZON, ACTION_DIM_ORI)  # [B, 1, H, 3]
+
         else:
-            raise ValueError(f"Unsupported number of sample steps: {self.config.num_sample_steps}")
-        
-        traj = cumsum_traj(x0)
-        # traj [64, 8, 3]    [x, y, heading]
-        result['pred_diff_traj'] = x0.view(BS, NUM_PROPOSALS, HORIZON, -1)# [8, 8, 8, 4] 每条 8 个未来点，每点是 delta 表示
-        result['pred_trajectorys'] = traj.view(BS, NUM_PROPOSALS, HORIZON, ACTION_DIM_ORI)#[8, 8, 8, 3]
+            # ── Original multi-proposal mode (backward compatible) ──
+            NUM_PROPOSALS = self.config.num_proposals
+
+            bev_query = bev_query.repeat_interleave(NUM_PROPOSALS, dim=0)
+            if context_query is not None:
+                context_query = context_query.repeat_interleave(NUM_PROPOSALS, dim=0)
+            size=(BS * NUM_PROPOSALS, HORIZON, ACTION_DIM_DELTA)
+            if self.config.noise_type == 'gaussian':
+                e = torch.randn(size, device=device) * self.config.noise_std
+            elif self.config.noise_type == 'multi_gaussian':
+                assert self.config.num_proposals % self.gaussian_mean.shape[0] == 0, "gaussian_mean must be divisible by num_proposals"
+                repeat_num = self.config.num_proposals // self.gaussian_mean.shape[0]
+                mean = self.gaussian_mean.unsqueeze(0).unsqueeze(2).to(device).repeat_interleave(repeat_num, dim=1)
+                std = self.gaussian_std.unsqueeze(0).unsqueeze(2).to(device).repeat_interleave(repeat_num, dim=1)
+                e = torch.randn((BS, NUM_PROPOSALS, HORIZON, ACTION_DIM_DELTA), device=device) * std + mean
+                e = e.view(size).to(dtype)
+            if self.config.num_sample_steps == 1:  
+                r = torch.zeros(BS*NUM_PROPOSALS, device=device)
+                t = torch.ones(BS*NUM_PROPOSALS, device=device)
+                u = self.model(e, r, t, bev_query, context_query, training=False)
+                x0 = e - u
+            elif self.config.num_sample_steps > 1:
+                z = e
+                time_steps = torch.linspace(1, 0, self.config.num_sample_steps + 1, device=device)
+                for i in range(self.config.num_sample_steps):
+                    t_cur = time_steps[i]
+                    t_next = time_steps[i + 1]
+                    t = torch.full((BS * NUM_PROPOSALS,), t_cur, device=device)
+                    r = torch.full((BS * NUM_PROPOSALS,), t_next, device=device)
+                    u = self.model(z, r, t, bev_query, context_query, training=False)
+                    z = z - (t_cur - t_next) * u
+                x0 = z
+            else:
+                raise ValueError(f"Unsupported number of sample steps: {self.config.num_sample_steps}")
+            
+            traj = cumsum_traj(x0)
+            result['pred_diff_traj'] = x0.view(BS, NUM_PROPOSALS, HORIZON, -1)
+            result['pred_trajectorys'] = traj.view(BS, NUM_PROPOSALS, HORIZON, ACTION_DIM_ORI)
 
         return result
 
@@ -274,7 +411,13 @@ class MeanfuserModel(nn.Module):
 
         self._meanflow_head = MeanFlowHead(config)
         self._semantic_map_head = SemanticMapHead(config)
-        self._arm_model_head = ARMModel(config)
+        
+        # Mode Selection Head (only when using multi_gaussian noise)
+        if config.noise_type == 'multi_gaussian':
+            num_anchors = self._meanflow_head.gaussian_mean.shape[0]
+            self._mode_selection_head = ModeSelectionHead(config, num_anchors)
+        else:
+            self._mode_selection_head = None
 
         self.use_beyonddrive = os.environ.get('USE_BEYONDDRIVE', None)
 
@@ -332,34 +475,64 @@ class MeanfuserModel(nn.Module):
         return encoder_output
         # encoder_output["bev_feature_upscale"]  [8, 64, 64, 64]  给 BEV semantic loss 用
         # encoder_output["status_query"]         [8, 1, 128]
-        # encoder_output["bev_query"]            [8, 1024, 128]  给 MeanFlow trajectory sampler 用
-        # encoder_output["trajectory_query"]     [8, 1, 128]
-        # encoder_output["context_query"]        [8, 30, 128]  给 ARM refinement 用
+        # encoder_output["bev_query"]            [8, 1024, 128]  给 MeanFlow / ModeSelectionHead 用
+        # encoder_output["trajectory_query"]     [8, 1, 128]   给 ModeSelectionHead 用
+        # encoder_output["context_query"]        [8, 30, 128]  给 MeanFlow / ModeSelectionHead 用
 
-    def get_meanfuser_loss(self, predictions, targets):
+    def get_meanfuser_loss(self, predictions, targets, current_epoch=0):
         results = {}
         encoder_output = predictions.pop('encoder_output')
 
-        meanflow_loss = self._meanflow_head(encoder_output, targets['trajectory'])
-        arm_loss = self._arm_model_head.get_arm_loss(predictions, targets)
+        # ── Mode Selection: compute anchor index with warmup schedule ──
+        selected_anchor_index = None
+        mode_loss = torch.tensor(0.0, device=encoder_output['bev_query'].device)
+        mode_top1_acc = torch.tensor(0.0, device=encoder_output['bev_query'].device)
+        
+        if self._mode_selection_head is not None and self._config.use_mode_selection:
+            mode_logits = predictions.pop('mode_logits')  # [B, K]
+            
+            # GT anchor label: nearest-neighbor in trajectory space [H, 3]
+            cluster_trajs = self._meanflow_head.cluster_trajs.to(targets['trajectory'].device)
+            anchor_label = compute_anchor_labels(targets['trajectory'], cluster_trajs)  # [B]
+            
+            # Mode selection CE loss (always computed to train the head)
+            mode_loss = F.cross_entropy(mode_logits, anchor_label)
+            with torch.no_grad():
+                mode_top1_acc = (mode_logits.argmax(dim=-1) == anchor_label).float().mean()
+            
+            # Three-phase schedule for selecting which anchor feeds MeanFlow noise
+            pred_anchor = mode_logits.detach().argmax(dim=-1)  # [B], detached
+            
+            warmup_epochs = self._config.anchor_warmup_epochs
+            switch_epochs = self._config.anchor_switch_epochs
+            
+            if current_epoch < warmup_epochs:
+                # Phase A: use GT oracle anchor (MeanFlow warmup)
+                selected_anchor_index = anchor_label
+            elif current_epoch < switch_epochs:
+                # Phase B: probabilistic mix of GT and predicted anchor
+                p_pred = (current_epoch - warmup_epochs) / max(switch_epochs - warmup_epochs, 1)
+                use_pred = torch.rand_like(anchor_label.float()) < p_pred
+                selected_anchor_index = torch.where(use_pred, pred_anchor, anchor_label)
+            else:
+                # Phase C: fully use predicted anchor (train-inference consistency)
+                selected_anchor_index = pred_anchor
+
+        # ── MeanFlow loss (with selected anchor or fallback to GT nearest) ──
+        meanflow_loss = self._meanflow_head(encoder_output, targets['trajectory'], 
+                                             selected_anchor_index=selected_anchor_index)
+        
         bev_semantic_loss, bev_semantic_map = self._semantic_map_head(encoder_output['bev_feature_upscale'], targets)
 
-        if self.use_beyonddrive is not None:
-            negative_index = (targets['negative_trajectory'].sum(-1).sum(-1) > 0)
-            delta_negative_trajectory = diff_traj(targets['negative_trajectory'])
-            negative_loss = ((predictions['diff_trajectory']-delta_negative_trajectory).abs().mean(-1).mean(-1))[negative_index].mean()
-            negative_loss = -negative_loss
-        else:
-            negative_loss = 0.0
-
         loss = self._config.meanflow_loss_weight * meanflow_loss \
-               + self._config.arm_loss_weight * arm_loss \
+               + self._config.mode_selection_weight * mode_loss \
                + self._config.bev_semantic_loss_weight * bev_semantic_loss
         
         results.update({
             "loss": loss,
             "meanflow_loss": self._config.meanflow_loss_weight * meanflow_loss,
-            "arm_loss": self._config.arm_loss_weight * arm_loss,
+            "mode_loss": self._config.mode_selection_weight * mode_loss,
+            "mode_top1_acc": mode_top1_acc,
             "bev_semantic_loss": self._config.bev_semantic_loss_weight * bev_semantic_loss,
         })
 
@@ -371,23 +544,28 @@ class MeanfuserModel(nn.Module):
         # Context Encoder
         encoder_output = self.encoder(features, targets)
         results['encoder_output'] = encoder_output
-        # encoder_output["bev_feature_upscale"]  [8, 64, 64, 64]  给 BEV semantic loss 用
-        # encoder_output["status_query"]         [8, 1, 128]
-        # encoder_output["bev_query"]            [8, 1024, 128]  给 MeanFlow trajectory sampler 用
-        # encoder_output["trajectory_query"]     [8, 1, 128]
-        # encoder_output["context_query"]        [8, 30, 128]  给 ARM refinement 用
 
+        # Mode Selection (if enabled)
+        selected_anchor_index = None
+        if self._mode_selection_head is not None and self._config.use_mode_selection:
+            mode_logits = self._mode_selection_head(encoder_output)  # [B, K]
+            results['mode_logits'] = mode_logits
+            
+            # Always use predicted top-1 anchor for single-trajectory output
+            # Training: get_meanfuser_loss uses its own schedule for MeanFlow loss noise,
+            #           but forward() always outputs single-trajectory for consistency
+            # Inference: same single-anchor path
+            selected_anchor_index = mode_logits.argmax(dim=-1)  # [B]
 
-
-        # Multi-modal Sample
-        trajectorys = self._meanflow_head.sample(encoder_output, targets['trajectory'])
+        # Sample trajectories (single-anchor when mode selection is active)
+        trajectorys = self._meanflow_head.sample(
+            encoder_output, targets['trajectory'],
+            selected_anchor_index=selected_anchor_index,
+        )
         results.update(trajectorys)
-        # "pred_diff_traj": [8, 8, 8, 4],
-        # "pred_trajectorys": [8, 8, 8, 3],
-
-        arm_model_output = self._arm_model_head(trajectorys, encoder_output)
-        results.update(arm_model_output)
-        # prediction["trajectory"]       [8, 8, 3]
-        # prediction["diff_trajectory"]  [8, 8, 4]
+        
+        # Provide "trajectory" key as the final single-modal output [B, H, 3]
+        # pred_trajectorys is [B, 1, H, 3] in single-anchor mode
+        results['trajectory'] = trajectorys['pred_trajectorys'].squeeze(1)
         
         return results
