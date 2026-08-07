@@ -120,6 +120,7 @@ class MeanfuserConfig:
     use_mode_selection: bool = False  # Enable mode selection head
     anchor_warmup_epochs: int = 5     # Phase A: use GT oracle anchor
     anchor_switch_epochs: int = 10    # Phase B->C: fully switch to predicted anchor
+    mode_soft_label_temperature: float = 0.5  # Distance-softened anchor target temperature
     
     # loss weights
     bev_semantic_loss_weight: float = 1.0

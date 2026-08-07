@@ -5,7 +5,7 @@
 # Key changes vs baseline (run_meanfuser_training_outsingle_traj_interface):
 #   - 16 Gaussian anchors (was 8) with per-component/dim std
 #   - Mode Selection Head with attention pooling
-#   - Three-phase anchor schedule: warmup(5ep) -> mix(5ep) -> predicted
+#   - Three-phase anchor schedule: warmup(20ep) -> mix(30ep) -> predicted
 #   - num_proposals=16 (matches anchor count for backward-compat ARM path)
 # =============================================================================
 set -e
@@ -30,7 +30,7 @@ export NUPLAN_MAPS_ROOT="$OPENSCENE_DATA_ROOT/maps"
 export NAVSIM_CACHE_ROOT="${NAVSIM_WORKSPACE}/cache"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 
-experiment_name="mode_selection_16anchor_warmup5_switch10"
+experiment_name="mode_selection_16anchor_soft05_warmup20_switch50"
 output_dir=/data/zhaomy/code/navsim_workspace/MeanFuser/exp/training_meanfuser_new_0805/${experiment_name}
 
 lr=2e-4
@@ -65,9 +65,11 @@ mkdir -p "${output_dir}"
     agent.config.noise_type=multi_gaussian \
     agent.config.navtrain_mean_std_path=${NAVSIM_EXP_ROOT}/navtrain_16_mean_std.pkl \
     +agent.config.use_mode_selection=True \
-    +agent.config.anchor_warmup_epochs=5 \
-    +agent.config.anchor_switch_epochs=10 \
-    +agent.config.mode_selection_weight=1.0 \
+    +agent.config.anchor_warmup_epochs=20 \
+    +agent.config.anchor_switch_epochs=50 \
+    +agent.config.mode_soft_label_temperature=0.5 \
+    +agent.config.mode_selection_weight=0.3 \
+    +agent.config.bev_semantic_loss_weight=1.5 \
     agent.lr=${lr} \
     cache_path=${NAVSIM_CACHE_ROOT}/trainval_v1_agent_future_cache \
     use_cache_without_dataset=True \

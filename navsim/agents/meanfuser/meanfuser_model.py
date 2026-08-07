@@ -96,17 +96,19 @@ class ModeSelectionHead(nn.Module):
         return logits
 
 
-def compute_anchor_labels(trajectories, cluster_trajs):
+def compute_anchor_targets(trajectories, cluster_trajs, temperature):
     """
-    Compute GT anchor labels by nearest-neighbor in trajectory space [H, 3].
+    Compute hard and soft anchor targets in trajectory space [H, 3].
     This matches the original MeanFlowHead.forward logic exactly:
         min_index = ||traj[:,None] - cluster_centers||.mean(dim=-1).argmin(dim=-1)
     
     Args:
         trajectories:  [B, HORIZON, 3]  GT trajectories (absolute x, y, heading)
         cluster_trajs: [K, HORIZON, 3]  anchor center trajectories (absolute space)
+        temperature: scalar controlling soft target sharpness
     Returns:
         hard_label: [B]  argmin index
+        soft_target: [B, K] distance-softened target distribution
     """
     # trajectories: [B, H, 3], cluster_trajs: [K, H, 3]
     # dist: [B, K]
@@ -114,7 +116,9 @@ def compute_anchor_labels(trajectories, cluster_trajs):
         trajectories[:, None, :, :] - cluster_trajs[None, :, :, :],  # [B, K, H, 3]
         dim=-1
     ).mean(dim=-1)  # [B, K]
-    return dist.argmin(dim=-1)  # [B]
+    hard_label = dist.argmin(dim=-1)  # [B]
+    soft_target = F.softmax(-dist / temperature, dim=-1)  # [B, K]
+    return hard_label, soft_target
 
 
 class MeanFlowHead(nn.Module):
@@ -491,12 +495,20 @@ class MeanfuserModel(nn.Module):
         if self._mode_selection_head is not None and self._config.use_mode_selection:
             mode_logits = predictions.pop('mode_logits')  # [B, K]
             
-            # GT anchor label: nearest-neighbor in trajectory space [H, 3]
+            # GT anchor targets: hard label for scheduling, soft target for mode selection loss
             cluster_trajs = self._meanflow_head.cluster_trajs.to(targets['trajectory'].device)
-            anchor_label = compute_anchor_labels(targets['trajectory'], cluster_trajs)  # [B]
+            anchor_label, soft_anchor_target = compute_anchor_targets(
+                targets['trajectory'],
+                cluster_trajs,
+                self._config.mode_soft_label_temperature,
+            )
             
-            # Mode selection CE loss (always computed to train the head)
-            mode_loss = F.cross_entropy(mode_logits, anchor_label)
+            # Mode selection KL loss (always computed to train the head)
+            mode_loss = F.kl_div(
+                F.log_softmax(mode_logits, dim=-1),
+                soft_anchor_target.detach(),
+                reduction='batchmean',
+            )
             with torch.no_grad():
                 mode_top1_acc = (mode_logits.argmax(dim=-1) == anchor_label).float().mean()
             
